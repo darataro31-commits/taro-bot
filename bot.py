@@ -1,6 +1,7 @@
 import asyncio
 import logging
 import os
+import random
 from datetime import datetime
 
 import aiosqlite
@@ -13,7 +14,7 @@ from aiogram.filters import Command
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
 from aiogram.fsm.storage.memory import MemoryStorage
-from aiogram.types import Message, CallbackQuery, InlineKeyboardMarkup, InlineKeyboardButton
+from aiogram.types import Message, CallbackQuery, InlineKeyboardMarkup, InlineKeyboardButton, ReplyKeyboardRemove
 from aiogram.client.default import DefaultBotProperties
 
 load_dotenv()
@@ -164,6 +165,61 @@ def get_horoscope(sign: str):
     return "😔 Не удалось загрузить гороскоп. Попробуйте позже."
 
 
+# ================= МИНИ-РАСКЛАДЫ =================
+MINI_SPREADS = [
+    """✨ <b>Мини-расклад «Что сейчас важно понять»</b>
+
+Карта: Королева Кубков
+
+Сейчас важно не торопить события и больше слушать себя.  
+Ты уже чувствуешь правильное направление, просто пока не до конца ему доверяешь.  
+Не нужно резких решений — дай ситуации и своим чувствам немного времени.  
+Ответ придёт сам, когда ты перестанешь себя подгонять.
+
+Если хочешь разобрать свою ситуацию глубже — напиши @taro_darinsight""",
+
+    """✨ <b>Мини-расклад «Что мешает двигаться»</b>
+
+Карта: 8 Мечей
+
+Ты застряла не из-за внешних обстоятельств, а из-за мыслей, которые крутятся по кругу.  
+Ситуация выглядит сложнее, чем есть на самом деле.  
+Сделай один маленький конкретный шаг — и почувствуешь, что выход ближе, чем казалось.
+
+Хочешь разобрать глубже? Пиши @taro_darinsight""",
+
+    """✨ <b>Мини-расклад «Куда смотреть»</b>
+
+Карта: Туз Пентаклей
+
+Сейчас хорошее время для чего-то нового и практичного.  
+Даже небольшой шаг в сторону того, что давно откладывала, даст ощущение опоры.  
+Не жди идеального момента — он уже есть.
+
+Если нужно разобрать твою ситуацию лично — @taro_darinsight""",
+
+    """✨ <b>Мини-расклад «Что отпустить»</b>
+
+Карта: 10 Мечей
+
+Старый сценарий уже закончился, даже если внутри ещё держишься за него.  
+Чем быстрее признаешь, что этот этап завершён, тем легче будет двигаться дальше.  
+Отпускание — это не поражение, а освобождение места для нового.
+
+Если хочешь поддержки в этом — напиши @taro_darinsight""",
+
+    """✨ <b>Мини-расклад «Твой ресурс сейчас»</b>
+
+Карта: Звезда
+
+У тебя уже есть внутренний свет и надежда, даже если сейчас кажется, что их мало.  
+Важно не тушить это состояние, а бережно его поддерживать.  
+Маленькие шаги в сторону того, что откликается, усилят это чувство.
+
+Хочешь разобрать глубже свою ситуацию? Пиши @taro_darinsight"""
+]
+
+
 # ================= ГЛАВНОЕ МЕНЮ =================
 async def main_menu(message: Message):
     kb = InlineKeyboardMarkup(inline_keyboard=[
@@ -261,7 +317,7 @@ async def admin_stats(call: CallbackQuery):
     ]))
 
 
-# ---------- РАССЫЛКА (с сохранением message_id) ----------
+# ---------- РАССЫЛКА ----------
 @dp.callback_query(F.data == "admin_broadcast")
 async def admin_broadcast(call: CallbackQuery, state: FSMContext):
     if call.from_user.id != ADMIN_ID:
@@ -282,7 +338,6 @@ async def process_broadcast(message: Message, state: FSMContext):
     text = message.html_text or message.text
     await state.clear()
 
-    # создаём запись о рассылке
     async with aiosqlite.connect(DB_PATH) as db:
         cursor = await db.execute(
             "INSERT INTO broadcasts (text, created_at) VALUES (?, ?)",
@@ -315,7 +370,7 @@ async def process_broadcast(message: Message, state: FSMContext):
     )
 
 
-# ---------- УДАЛЕНИЕ КОНКРЕТНОЙ РАССЫЛКИ ----------
+# ---------- УДАЛЕНИЕ РАССЫЛКИ ----------
 @dp.callback_query(F.data == "admin_delete_broadcast")
 async def admin_delete_broadcast(call: CallbackQuery):
     if call.from_user.id != ADMIN_ID:
@@ -441,7 +496,6 @@ async def schedule_time(message: Message, state: FSMContext):
 
 
 async def do_scheduled_broadcast(text: str):
-    # создаём broadcast и сохраняем message_id
     async with aiosqlite.connect(DB_PATH) as db:
         cursor = await db.execute(
             "INSERT INTO broadcasts (text, created_at) VALUES (?, ?)",
@@ -473,6 +527,7 @@ async def tarot_section(call: CallbackQuery):
     kb = InlineKeyboardMarkup(inline_keyboard=[
         [InlineKeyboardButton(text="🃏 Карта Дня", callback_data="card_of_day")],
         [InlineKeyboardButton(text="🌟 Гороскоп на сегодня", callback_data="horoscope")],
+        [InlineKeyboardButton(text="✨ Мини-расклад (бесплатно)", callback_data="mini_spread")],
         [InlineKeyboardButton(text="💳 Заказать личный расклад", callback_data="order_spread")],
         [InlineKeyboardButton(text="🎂 Таро-профиль по дате рождения", callback_data="birth_profile")],
         [InlineKeyboardButton(text="📅 Аркан месяца по дате рождения", callback_data="month_arcan")],
@@ -495,7 +550,7 @@ async def psychology_section(call: CallbackQuery):
 async def send_card_of_day(call: CallbackQuery):
     await log_click(call.from_user.id, "card_of_day")
     await call.message.edit_text("🃏 Загружаю Карту Дня...")
-    text = f"🃏 <b>Карта Дня</b>\n\n{get_card_of_the_day()}"
+    text = f"🃏 <b>Карта Дня</b>\n\n{get_card_of_the_day()}\n\nЕсли хочешь разобрать свою ситуацию глубже — напиши @taro_darinsight"
     kb = InlineKeyboardMarkup(inline_keyboard=[
         [InlineKeyboardButton(text="🔄 Обновить", callback_data="card_of_day")],
         [InlineKeyboardButton(text="↩️ Назад", callback_data="tarot_section")]
@@ -519,10 +574,21 @@ async def send_horoscope(call: CallbackQuery):
     sign = call.data[4:]
     name = zodiacs.get(sign, sign)
     await call.message.edit_text(f"🌟 Загружаю гороскоп для <b>{name}</b>...")
-    text = f"🌟 <b>Гороскоп — {name}</b>\n\n{get_horoscope(sign)}"
+    text = f"🌟 <b>Гороскоп — {name}</b>\n\n{get_horoscope(sign)}\n\nЕсли хочешь разобрать свою ситуацию глубже — напиши @taro_darinsight"
     kb = InlineKeyboardMarkup(inline_keyboard=[
         [InlineKeyboardButton(text="🔄 Обновить", callback_data=f"hor_{sign}")],
         [InlineKeyboardButton(text="↩️ Назад", callback_data="horoscope")]
+    ])
+    await call.message.edit_text(text, reply_markup=kb)
+
+
+@dp.callback_query(F.data == "mini_spread")
+async def mini_spread(call: CallbackQuery):
+    await log_click(call.from_user.id, "mini_spread")
+    text = random.choice(MINI_SPREADS)
+    kb = InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="🔄 Ещё один", callback_data="mini_spread")],
+        [InlineKeyboardButton(text="↩️ Назад", callback_data="tarot_section")]
     ])
     await call.message.edit_text(text, reply_markup=kb)
 
@@ -712,6 +778,10 @@ async def check_sub(call: CallbackQuery):
 @dp.message(Command("start"))
 async def start(message: Message):
     await add_user(message.from_user.id, message.from_user.username, message.from_user.first_name)
+    
+    # Убираем старую reply-клавиатуру
+    await message.answer("Обновляю меню...", reply_markup=ReplyKeyboardRemove())
+    
     if await check_subscriptions(message.from_user.id):
         await main_menu(message)
     else:
