@@ -165,8 +165,7 @@ def get_horoscope(sign: str):
     return "😔 Не удалось загрузить гороскоп. Попробуйте позже."
 
 
-# ================= МИНИ-РАСКЛАДЫ =================
-# ================= КАРТЫ ДЛЯ МИНИ-РАСКЛАДОВ =================
+# ================= КАРТЫ ДЛЯ МИНИ-РАСКЛАДОВ (78 карт) =================
 TAROT_CARDS = [
     {"name": "Шут", "text": "Сейчас хорошее время для чего-то нового. Не обязательно знать все шаги заранее — иногда важно просто сделать первый. Доверься себе чуть больше, чем обычно."},
     {"name": "Маг", "text": "У тебя уже есть всё необходимое, чтобы начать. Важно не ждать идеального момента, а собрать то, что есть, и направить это в одно направление."},
@@ -190,7 +189,6 @@ TAROT_CARDS = [
     {"name": "Солнце", "text": "Есть повод порадоваться и признать, что уже получается. Даже маленькие успехи имеют значение."},
     {"name": "Суд", "text": "Пришло время честно посмотреть на себя и сделать выводы. Это не про осуждение, а про возможность начать по-другому."},
     {"name": "Мир", "text": "Один цикл завершается. Ты уже прошла важный этап — можно позволить себе это признать и двигаться дальше."},
-
     {"name": "Туз Жезлов", "text": "Появилась искра и желание что-то начать. Даже небольшой шаг в сторону того, что зажигает, уже имеет значение."},
     {"name": "2 Жезлов", "text": "Ты на пороге выбора. Полезно посмотреть чуть дальше, чем на сегодняшний день, и понять, куда тебе хочется."},
     {"name": "3 Жезлов", "text": "То, что ты начала, уже набирает ход. Можно немного подождать и посмотреть, как оно развивается."},
@@ -205,7 +203,6 @@ TAROT_CARDS = [
     {"name": "Рыцарь Жезлов", "text": "Есть энергия и желание действовать. Важно не сжечь её всю сразу, а направить в одно понятное русло."},
     {"name": "Королева Жезлов", "text": "Ты в контакте со своей силой и теплом. Когда ты опираешься на себя, другим тоже становится легче рядом."},
     {"name": "Король Жезлов", "text": "У тебя есть видение и способность вести. Сейчас важно не только зажигать, но и держать направление."},
-
     {"name": "Туз Кубков", "text": "Появилось новое чувство или эмоциональный импульс. Можно позволить себе его почувствовать, не торопясь с выводами."},
     {"name": "2 Кубков", "text": "Важен контакт и взаимность. Обрати внимание, как ты сейчас в отношениях — есть ли место для честного обмена."},
     {"name": "3 Кубков", "text": "Есть повод разделить радость или поддержку с другими. Даже небольшое общение с близкими может дать силы."},
@@ -220,7 +217,6 @@ TAROT_CARDS = [
     {"name": "Рыцарь Кубков", "text": "Есть романтический или эмоциональный импульс. Важно не идеализировать, а смотреть на реальность тоже."},
     {"name": "Королева Кубков", "text": "Ты в контакте со своими чувствами и умеешь поддерживать. Сейчас это твоя сила."},
     {"name": "Король Кубков", "text": "Есть эмоциональная зрелость и спокойствие. Ты можешь быть опорой и для себя, и для других."},
-
     {"name": "Туз Мечей", "text": "Появилась ясность. Можно сказать правду — себе или другим — и от этого станет легче."},
     {"name": "2 Мечей", "text": "Ты в паузе и не хочешь выбирать. Иногда полезно признать, что решение пока не готово."},
     {"name": "3 Мечей", "text": "Есть боль или разочарование. Важно дать себе время прожить это, не застревая надолго."},
@@ -235,7 +231,6 @@ TAROT_CARDS = [
     {"name": "Рыцарь Мечей", "text": "Есть желание быстро действовать и говорить прямо. Важно не поранить себя и других скоростью."},
     {"name": "Королева Мечей", "text": "Ты видишь ситуацию ясно и можешь говорить честно. Это твоя сила, если использовать её бережно."},
     {"name": "Король Мечей", "text": "Есть способность принимать решения на основе ясности. Сейчас полезно опираться на факты и логику."},
-
     {"name": "Туз Пентаклей", "text": "Появилась реальная возможность. Даже небольшой практический шаг может дать ощущение опоры."},
     {"name": "2 Пентаклей", "text": "Ты жонглируешь несколькими делами. Важно найти баланс и не пытаться успеть всё идеально."},
     {"name": "3 Пентаклей", "text": "Хорошо работает сотрудничество и обучение. Не обязательно всё делать в одиночку."},
@@ -252,23 +247,6 @@ TAROT_CARDS = [
     {"name": "Король Пентаклей", "text": "Есть устойчивость и способность обеспечивать. Ты можешь быть опорой."}
 ]
 
-# Обработчик мини-расклада (замени старый)
-@dp.callback_query(F.data == "mini_spread")
-async def mini_spread(call: CallbackQuery):
-    await log_click(call.from_user.id, "mini_spread")
-    card = random.choice(TAROT_CARDS)
-    text = f"""✨ <b>Мини-расклад</b>
-
-Карта: {card['name']}
-
-{card['text']}
-
-Если хочешь разобрать свою ситуацию глубже — напиши @taro_darinsight"""
-    kb = InlineKeyboardMarkup(inline_keyboard=[
-        [InlineKeyboardButton(text="🔄 Ещё один расклад", callback_data="mini_spread")],
-        [InlineKeyboardButton(text="↩️ Назад", callback_data="tarot_section")]
-    ])
-    await call.message.edit_text(text, reply_markup=kb)
 
 # ================= ГЛАВНОЕ МЕНЮ =================
 async def main_menu(message: Message):
@@ -577,7 +555,7 @@ async def tarot_section(call: CallbackQuery):
     kb = InlineKeyboardMarkup(inline_keyboard=[
         [InlineKeyboardButton(text="🃏 Карта Дня", callback_data="card_of_day")],
         [InlineKeyboardButton(text="🌟 Гороскоп на сегодня", callback_data="horoscope")],
-        [InlineKeyboardButton(text="✨ Мини-расклад (бесплатно)", callback_data="mini_spread")],
+        [InlineKeyboardButton(text="✨ Мини-расклад (бесплатно)", callback_data="mini_spread_intro")],
         [InlineKeyboardButton(text="💳 Заказать личный расклад", callback_data="order_spread")],
         [InlineKeyboardButton(text="🎂 Таро-профиль по дате рождения", callback_data="birth_profile")],
         [InlineKeyboardButton(text="📅 Аркан месяца по дате рождения", callback_data="month_arcan")],
@@ -602,7 +580,6 @@ async def send_card_of_day(call: CallbackQuery):
     await call.message.edit_text("🃏 Загружаю Карту Дня...")
     text = f"🃏 <b>Карта Дня</b>\n\n{get_card_of_the_day()}\n\nЕсли хочешь разобрать свою ситуацию глубже — напиши @taro_darinsight"
     kb = InlineKeyboardMarkup(inline_keyboard=[
-        [InlineKeyboardButton(text="🔄 Обновить", callback_data="card_of_day")],
         [InlineKeyboardButton(text="↩️ Назад", callback_data="tarot_section")]
     ])
     await call.message.edit_text(text, reply_markup=kb)
@@ -626,8 +603,21 @@ async def send_horoscope(call: CallbackQuery):
     await call.message.edit_text(f"🌟 Загружаю гороскоп для <b>{name}</b>...")
     text = f"🌟 <b>Гороскоп — {name}</b>\n\n{get_horoscope(sign)}\n\nЕсли хочешь разобрать свою ситуацию глубже — напиши @taro_darinsight"
     kb = InlineKeyboardMarkup(inline_keyboard=[
-        [InlineKeyboardButton(text="🔄 Обновить", callback_data=f"hor_{sign}")],
         [InlineKeyboardButton(text="↩️ Назад", callback_data="horoscope")]
+    ])
+    await call.message.edit_text(text, reply_markup=kb)
+
+
+@dp.callback_query(F.data == "mini_spread_intro")
+async def mini_spread_intro(call: CallbackQuery):
+    text = """✨ <b>Мини-расклад</b>
+
+Подумай о ситуации или вопросе, который тебя сейчас беспокоит.
+
+Когда будешь готова — нажми кнопку ниже, и я пришлю тебе карту с посланием."""
+    kb = InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="🔮 Получить расклад", callback_data="mini_spread")],
+        [InlineKeyboardButton(text="↩️ Назад", callback_data="tarot_section")]
     ])
     await call.message.edit_text(text, reply_markup=kb)
 
@@ -635,9 +625,16 @@ async def send_horoscope(call: CallbackQuery):
 @dp.callback_query(F.data == "mini_spread")
 async def mini_spread(call: CallbackQuery):
     await log_click(call.from_user.id, "mini_spread")
-    text = random.choice(MINI_SPREADS)
+    card = random.choice(TAROT_CARDS)
+    text = f"""✨ <b>Мини-расклад</b>
+
+Карта: {card['name']}
+
+{card['text']}
+
+Если хочешь разобрать свою ситуацию глубже — напиши @taro_darinsight"""
     kb = InlineKeyboardMarkup(inline_keyboard=[
-        [InlineKeyboardButton(text="🔄 Ещё один", callback_data="mini_spread")],
+        [InlineKeyboardButton(text="🔄 Ещё один расклад", callback_data="mini_spread")],
         [InlineKeyboardButton(text="↩️ Назад", callback_data="tarot_section")]
     ])
     await call.message.edit_text(text, reply_markup=kb)
@@ -648,7 +645,7 @@ async def mini_spread(call: CallbackQuery):
 async def order_spread(call: CallbackQuery):
     text = """🃏 <b>Заказать личный расклад</b>
 
-Привет! Я занимаюсь Таро уже 7 лет и смотрю на карты не как на магию, а как на мощный инструмент работы с бессознательным.
+Привет! Я занимаюсь Таро уже 5 лет и смотрю на карты не как на магию, а как на мощный инструмент работы с бессознательным.
 
 Это глубокая психологическая работа: карты помогают вытащить на поверхность то, что ты уже знаешь внутри, но пока не можешь сформулировать сам. Я не провожу ритуалы, не работаю с «энергетикой» и не даю «предсказаний судьбы». Только честный разбор ситуации через архетипы и психологию.
 
@@ -830,7 +827,11 @@ async def start(message: Message):
     await add_user(message.from_user.id, message.from_user.username, message.from_user.first_name)
     
     # Убираем старую reply-клавиатуру
-    await message.answer("Обновляю меню...", reply_markup=ReplyKeyboardRemove())
+    await message.answer(".", reply_markup=ReplyKeyboardRemove())
+    try:
+        await message.delete()
+    except:
+        pass
     
     if await check_subscriptions(message.from_user.id):
         await main_menu(message)
