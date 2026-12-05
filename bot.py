@@ -10,12 +10,19 @@ from apscheduler.schedulers.asyncio import AsyncIOScheduler
 from bs4 import BeautifulSoup
 from dotenv import load_dotenv
 from aiogram import Bot, Dispatcher, F
-from aiogram.filters import Command
+from aiogram.filters import Command, CommandStart, CommandObject
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
 from aiogram.fsm.storage.memory import MemoryStorage
-from aiogram.types import Message, CallbackQuery, InlineKeyboardMarkup, InlineKeyboardButton, ReplyKeyboardRemove
+from aiogram.types import (
+    Message,
+    CallbackQuery,
+    InlineKeyboardMarkup,
+    InlineKeyboardButton,
+    ReplyKeyboardRemove,
+)
 from aiogram.client.default import DefaultBotProperties
+from aiogram.exceptions import TelegramBadRequest
 
 load_dotenv()
 
@@ -39,6 +46,58 @@ class AdminStates(StatesGroup):
     waiting_schedule_time = State()
 
 
+class LeadStates(StatesGroup):
+    topic = State()
+    urgency = State()
+    format_choice = State()
+    request_text = State()
+
+
+# ================= РИЛС-ВОРОНКИ =================
+# Ссылки для Инсты:
+# https://t.me/Darinsight_bot?start=rels_trevoga
+# https://t.me/Darinsight_bot?start=rels_otnosheniya
+# https://t.me/Darinsight_bot?start=rels_vybor
+REEL_LANDINGS = {
+    "rels_trevoga": {
+        "title": "тревога",
+        "welcome": (
+            "👋 Ты пришла из рилса про тревогу.\n\n"
+            "Сначала подпишись на 2 канала — открою короткий мини-разбор "
+            "и покажу, чем могу помочь дальше."
+        ),
+        "gift_intro": (
+            "🕊 <b>Мини-разбор по теме «тревога»</b>\n\n"
+            "Держи карту как точку опоры на сегодня:"
+        ),
+    },
+    "rels_otnosheniya": {
+        "title": "отношения",
+        "welcome": (
+            "👋 Ты пришла из рилса про отношения.\n\n"
+            "Подпишись на 2 канала — открою мини-разбор по теме "
+            "и варианты, как можно разобрать ситуацию глубже."
+        ),
+        "gift_intro": (
+            "💕 <b>Мини-разбор по теме «отношения»</b>\n\n"
+            "Держи карту как мягкую подсказку к ситуации:"
+        ),
+    },
+    "rels_vybor": {
+        "title": "выбор",
+        "welcome": (
+            "👋 Ты пришла из рилса про выбор / решение.\n\n"
+            "Подпишись на 2 канала — открою мини-разбор "
+            "и следующий шаг, если захочешь углубиться."
+        ),
+        "gift_intro": (
+            "🧭 <b>Мини-разбор по теме «выбор»</b>\n\n"
+            "Держи карту как ориентир, на что опереться:"
+        ),
+    },
+}
+
+
 # ================= БАЗА ДАННЫХ =================
 async def init_db():
     async with aiosqlite.connect(DB_PATH) as db:
@@ -48,7 +107,8 @@ async def init_db():
                 username TEXT,
                 first_name TEXT,
                 joined_at TEXT,
-                last_activity TEXT
+                last_activity TEXT,
+                source TEXT
             )
         """)
         await db.execute("""
@@ -82,21 +142,63 @@ async def init_db():
                 status TEXT DEFAULT 'pending'
             )
         """)
+        await db.execute("""
+            CREATE TABLE IF NOT EXISTS leads (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                user_id INTEGER,
+                username TEXT,
+                first_name TEXT,
+                source TEXT,
+                topic TEXT,
+                urgency TEXT,
+                format TEXT,
+                request_text TEXT,
+                created_at TEXT,
+                status TEXT DEFAULT 'new'
+            )
+        """)
+        # миграция для старых БД
+        try:
+            await db.execute("ALTER TABLE users ADD COLUMN source TEXT")
+        except Exception:
+            pass
         await db.commit()
 
 
-async def add_user(user_id: int, username: str = None, first_name: str = None):
+async def add_user(user_id: int, username: str = None, first_name: str = None, source: str = None):
     now = datetime.now().isoformat()
     async with aiosqlite.connect(DB_PATH) as db:
         await db.execute("""
-            INSERT INTO users (user_id, username, first_name, joined_at, last_activity)
-            VALUES (?, ?, ?, ?, ?)
+            INSERT INTO users (user_id, username, first_name, joined_at, last_activity, source)
+            VALUES (?, ?, ?, ?, ?, ?)
             ON CONFLICT(user_id) DO UPDATE SET
                 username=excluded.username,
                 first_name=excluded.first_name,
-                last_activity=excluded.last_activity
-        """, (user_id, username, first_name, now, now))
+                last_activity=excluded.last_activity,
+                source=COALESCE(excluded.source, users.source)
+        """, (user_id, username, first_name, now, now, source or None))
         await db.commit()
+
+
+async def set_user_source(user_id: int, source: str):
+    if not source:
+        return
+    async with aiosqlite.connect(DB_PATH) as db:
+        await db.execute(
+            "UPDATE users SET source = ? WHERE user_id = ?",
+            (source, user_id)
+        )
+        await db.commit()
+
+
+async def get_user_source(user_id: int) -> str | None:
+    async with aiosqlite.connect(DB_PATH) as db:
+        async with db.execute(
+            "SELECT source FROM users WHERE user_id = ?",
+            (user_id,)
+        ) as cur:
+            row = await cur.fetchone()
+            return row[0] if row else None
 
 
 async def log_click(user_id: int, button: str):
@@ -107,6 +209,41 @@ async def log_click(user_id: int, button: str):
             (user_id, button, now)
         )
         await db.commit()
+
+
+async def save_lead(
+    user_id: int,
+    username: str | None,
+    first_name: str | None,
+    source: str | None,
+    topic: str,
+    urgency: str,
+    format_choice: str,
+    request_text: str,
+) -> int:
+    now = datetime.now().isoformat()
+    async with aiosqlite.connect(DB_PATH) as db:
+        cur = await db.execute(
+            """
+            INSERT INTO leads (
+                user_id, username, first_name, source,
+                topic, urgency, format, request_text, created_at, status
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'new')
+            """,
+            (
+                user_id,
+                username,
+                first_name,
+                source,
+                topic,
+                urgency,
+                format_choice,
+                request_text,
+                now,
+            ),
+        )
+        await db.commit()
+        return cur.lastrowid
 
 
 # ================= ПОДПИСКА =================
@@ -129,10 +266,31 @@ def get_subscribe_keyboard():
     ])
 
 
+def after_value_kb(back_callback: str = "tarot_section"):
+    """CTA после бесплатной ценности — заявка / оффер / назад."""
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="📝 Оставить заявку", callback_data="lead_start")],
+        [InlineKeyboardButton(text="📅 Аркан месяца — 399 ₽", callback_data="month_arcan")],
+        [InlineKeyboardButton(text="↩️ Назад", callback_data=back_callback)]
+    ])
+
+
+def reel_gift_kb():
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="📝 Оставить заявку", callback_data="lead_start")],
+        [InlineKeyboardButton(text="📅 Аркан месяца — 399 ₽", callback_data="month_arcan")],
+        [InlineKeyboardButton(text="🎴 В главное меню", callback_data="back_to_main")]
+    ])
+
+
 # ================= КАРТА ДНЯ И ГОРОСКОП =================
 def get_card_of_the_day():
     try:
-        r = requests.get("https://horoscopes.rambler.ru/taro/", headers={"User-Agent": "Mozilla/5.0"}, timeout=10)
+        r = requests.get(
+            "https://horoscopes.rambler.ru/taro/",
+            headers={"User-Agent": "Mozilla/5.0"},
+            timeout=10,
+        )
         soup = BeautifulSoup(r.text, "html.parser")
         card = soup.find("h2", string=lambda t: t and "Карта Таро сегодня" in t)
         if card:
@@ -153,7 +311,11 @@ zodiacs = {
 
 def get_horoscope(sign: str):
     try:
-        r = requests.get(f"https://horoscopes.rambler.ru/{sign}/", headers={"User-Agent": "Mozilla/5.0"}, timeout=15)
+        r = requests.get(
+            f"https://horoscopes.rambler.ru/{sign}/",
+            headers={"User-Agent": "Mozilla/5.0"},
+            timeout=15,
+        )
         soup = BeautifulSoup(r.text, "html.parser")
         for sel in ["div.horoscope__text", "div.article__text", "p"]:
             for el in soup.select(sel):
@@ -248,22 +410,249 @@ TAROT_CARDS = [
 ]
 
 
-# ================= ГЛАВНОЕ МЕНЮ =================
-async def main_menu(message: Message):
+# ================= ХЕЛПЕРЫ ОТВЕТА =================
+async def safe_edit(message: Message, text: str, reply_markup=None):
+    try:
+        await message.edit_text(text, reply_markup=reply_markup)
+    except TelegramBadRequest:
+        await message.answer(text, reply_markup=reply_markup)
+
+
+def main_menu_kb(user_id: int) -> InlineKeyboardMarkup:
     kb = InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="📝 Оставить заявку", callback_data="lead_start")],
+        [InlineKeyboardButton(text="📅 Аркан месяца — 399 ₽", callback_data="month_arcan")],
         [InlineKeyboardButton(text="🔮 Расклады Таро", callback_data="tarot_section")],
         [InlineKeyboardButton(text="🧠 Психология", callback_data="psychology_section")],
         [InlineKeyboardButton(text="ℹ️ Обо мне / Помощь", callback_data="about")]
     ])
-    if message.from_user.id == ADMIN_ID:
-        kb.inline_keyboard.append([InlineKeyboardButton(text="🛠 Админ-панель", callback_data="admin_panel")])
-    await message.answer("🎴 <b>Главное меню Таро и Психологии от Дарьи</b>", reply_markup=kb)
+    if user_id == ADMIN_ID:
+        kb.inline_keyboard.append(
+            [InlineKeyboardButton(text="🛠 Админ-панель", callback_data="admin_panel")]
+        )
+    return kb
+
+
+async def show_main_menu(target: Message, user_id: int, edit: bool = False):
+    text = "🎴 <b>Главное меню Таро и Психологии от Дарьи</b>"
+    kb = main_menu_kb(user_id)
+    if edit:
+        await safe_edit(target, text, kb)
+    else:
+        await target.answer(text, reply_markup=kb)
+
+
+async def deliver_reel_gift(message: Message, user_id: int, source: str, edit: bool = False):
+    """После подписки: тематический бесплатный подарок → CTA на заявку/оффер."""
+    landing = REEL_LANDINGS.get(source)
+    card = random.choice(TAROT_CARDS)
+    await log_click(user_id, f"reel_gift_{source}")
+
+    if landing:
+        text = (
+            f"{landing['gift_intro']}\n\n"
+            f"<b>Карта: {card['name']}</b>\n\n"
+            f"{card['text']}\n\n"
+            "Если откликнулось — оставь заявку. Я увижу её в боте и отвечу.\n"
+            "Или возьми <b>Аркан месяца за 399 ₽</b> — короткий PDF-разбор энергии месяца."
+        )
+    else:
+        text = (
+            f"✨ <b>Мини-разбор для тебя</b>\n\n"
+            f"<b>Карта: {card['name']}</b>\n\n"
+            f"{card['text']}\n\n"
+            "Если хочешь углубиться — оставь заявку или посмотри Аркан месяца."
+        )
+
+    kb = reel_gift_kb()
+    if edit:
+        await safe_edit(message, text, kb)
+    else:
+        await message.answer(text, reply_markup=kb)
+
+
+async def after_subscribe_flow(message: Message, user_id: int, edit: bool = False):
+    source = await get_user_source(user_id)
+    if source and source in REEL_LANDINGS:
+        await deliver_reel_gift(message, user_id, source, edit=edit)
+    else:
+        await show_main_menu(message, user_id, edit=edit)
+
+
+# ================= ГЛАВНОЕ МЕНЮ =================
+async def main_menu(message: Message):
+    await show_main_menu(message, message.chat.id, edit=False)
+
+
+# ================= ЗАЯВКА (КВИЗ) =================
+def lead_topic_kb():
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="💕 Отношения", callback_data="lead_topic_otnosheniya")],
+        [InlineKeyboardButton(text="🕊 Тревога / состояние", callback_data="lead_topic_trevoga")],
+        [InlineKeyboardButton(text="🧭 Выбор / решение", callback_data="lead_topic_vybor")],
+        [InlineKeyboardButton(text="✨ Другое", callback_data="lead_topic_other")],
+        [InlineKeyboardButton(text="❌ Отмена", callback_data="back_to_main")]
+    ])
+
+
+def lead_urgency_kb():
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="⚡️ Сегодня–завтра", callback_data="lead_urg_soon")],
+        [InlineKeyboardButton(text="📅 На этой неделе", callback_data="lead_urg_week")],
+        [InlineKeyboardButton(text="🌤 Просто узнать", callback_data="lead_urg_later")],
+        [InlineKeyboardButton(text="❌ Отмена", callback_data="back_to_main")]
+    ])
+
+
+def lead_format_kb():
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="🎧 Аудио-расклад", callback_data="lead_fmt_audio")],
+        [InlineKeyboardButton(text="📅 Аркан месяца — 399 ₽", callback_data="lead_fmt_arcan")],
+        [InlineKeyboardButton(text="🪴 Консультация", callback_data="lead_fmt_consult")],
+        [InlineKeyboardButton(text="❌ Отмена", callback_data="back_to_main")]
+    ])
+
+
+TOPIC_LABELS = {
+    "otnosheniya": "Отношения",
+    "trevoga": "Тревога / состояние",
+    "vybor": "Выбор / решение",
+    "other": "Другое",
+}
+URGENCY_LABELS = {
+    "soon": "Сегодня–завтра",
+    "week": "На этой неделе",
+    "later": "Просто узнать",
+}
+FORMAT_LABELS = {
+    "audio": "Аудио-расклад",
+    "arcan": "Аркан месяца — 399 ₽",
+    "consult": "Консультация",
+}
+
+
+@dp.callback_query(F.data == "lead_start")
+async def lead_start(call: CallbackQuery, state: FSMContext):
+    await log_click(call.from_user.id, "lead_start")
+    await state.clear()
+    await state.set_state(LeadStates.topic)
+    await safe_edit(
+        call.message,
+        "📝 <b>Заявка</b>\n\nШаг 1/3 — что сейчас больше всего беспокоит?",
+        lead_topic_kb(),
+    )
+    await call.answer()
+
+
+@dp.callback_query(F.data.startswith("lead_topic_"), LeadStates.topic)
+async def lead_topic(call: CallbackQuery, state: FSMContext):
+    key = call.data.replace("lead_topic_", "")
+    await state.update_data(topic=TOPIC_LABELS.get(key, key))
+    await state.set_state(LeadStates.urgency)
+    await safe_edit(
+        call.message,
+        "📝 <b>Заявка</b>\n\nШаг 2/3 — как срочно нужен ответ?",
+        lead_urgency_kb(),
+    )
+    await call.answer()
+
+
+@dp.callback_query(F.data.startswith("lead_urg_"), LeadStates.urgency)
+async def lead_urgency(call: CallbackQuery, state: FSMContext):
+    key = call.data.replace("lead_urg_", "")
+    await state.update_data(urgency=URGENCY_LABELS.get(key, key))
+    await state.set_state(LeadStates.format_choice)
+    await safe_edit(
+        call.message,
+        "📝 <b>Заявка</b>\n\nШаг 3/3 — какой формат тебе ближе?",
+        lead_format_kb(),
+    )
+    await call.answer()
+
+
+@dp.callback_query(F.data.startswith("lead_fmt_"), LeadStates.format_choice)
+async def lead_format(call: CallbackQuery, state: FSMContext):
+    key = call.data.replace("lead_fmt_", "")
+    fmt = FORMAT_LABELS.get(key, key)
+    await state.update_data(format_choice=fmt)
+
+    # Аркан месяца — сразу на карточку услуги
+    if key == "arcan":
+        await state.clear()
+        await call.answer()
+        await month_arcan(call)
+        return
+
+    await state.set_state(LeadStates.request_text)
+    await safe_edit(
+        call.message,
+        "✍️ Коротко опиши запрос одним–двумя предложениями.\n\n"
+        "Можно просто: «хочу разобрать отношения» / «тревога и не знаю, с чего начать».\n\n"
+        "Отмена: /cancel",
+        InlineKeyboardMarkup(inline_keyboard=[
+            [InlineKeyboardButton(text="❌ Отмена", callback_data="back_to_main")]
+        ]),
+    )
+    await call.answer()
+
+
+@dp.message(LeadStates.request_text)
+async def lead_request_text(message: Message, state: FSMContext):
+    data = await state.get_data()
+    request_text = (message.text or "").strip()
+    if len(request_text) < 3:
+        await message.answer("Напиши чуть подробнее — хотя бы несколько слов.")
+        return
+
+    source = await get_user_source(message.from_user.id)
+    lead_id = await save_lead(
+        user_id=message.from_user.id,
+        username=message.from_user.username,
+        first_name=message.from_user.first_name,
+        source=source,
+        topic=data.get("topic", "—"),
+        urgency=data.get("urgency", "—"),
+        format_choice=data.get("format_choice", "—"),
+        request_text=request_text,
+    )
+    await log_click(message.from_user.id, "lead_submitted")
+    await state.clear()
+
+    await message.answer(
+        "✅ <b>Заявка отправлена!</b>\n\n"
+        "Я увидела её и скоро отвечу здесь или в личных сообщениях.\n"
+        "Пока можешь вернуться в меню или посмотреть Аркан месяца.",
+        reply_markup=InlineKeyboardMarkup(inline_keyboard=[
+            [InlineKeyboardButton(text="📅 Аркан месяца — 399 ₽", callback_data="month_arcan")],
+            [InlineKeyboardButton(text="🎴 В меню", callback_data="back_to_main")]
+        ]),
+    )
+
+    if ADMIN_ID:
+        uname = f"@{message.from_user.username}" if message.from_user.username else "—"
+        try:
+            await bot.send_message(
+                ADMIN_ID,
+                (
+                    f"🆕 <b>Новая заявка #{lead_id}</b>\n\n"
+                    f"👤 <code>{message.from_user.id}</code> {uname} "
+                    f"({message.from_user.first_name or '—'})\n"
+                    f"📣 Источник: <b>{source or 'прямой /start'}</b>\n"
+                    f"🎯 Тема: {data.get('topic', '—')}\n"
+                    f"⏱ Срочность: {data.get('urgency', '—')}\n"
+                    f"📦 Формат: {data.get('format_choice', '—')}\n"
+                    f"💬 Запрос: {request_text}"
+                ),
+            )
+        except Exception:
+            logging.exception("Не удалось отправить заявку админу")
 
 
 # ================= АДМИН-ПАНЕЛЬ =================
 def admin_kb():
     return InlineKeyboardMarkup(inline_keyboard=[
         [InlineKeyboardButton(text="📊 Статистика", callback_data="admin_stats")],
+        [InlineKeyboardButton(text="📥 Заявки", callback_data="admin_leads")],
         [InlineKeyboardButton(text="📢 Рассылка", callback_data="admin_broadcast")],
         [InlineKeyboardButton(text="⏰ Отложенная рассылка", callback_data="admin_schedule")],
         [InlineKeyboardButton(text="🗑 Удалить рассылку", callback_data="admin_delete_broadcast")],
@@ -275,7 +664,43 @@ def admin_kb():
 async def admin_panel(call: CallbackQuery):
     if call.from_user.id != ADMIN_ID:
         return await call.answer("Нет доступа", show_alert=True)
-    await call.message.edit_text("🛠 <b>Админ-панель</b>", reply_markup=admin_kb())
+    await safe_edit(call.message, "🛠 <b>Админ-панель</b>", admin_kb())
+
+
+@dp.callback_query(F.data == "admin_leads")
+async def admin_leads(call: CallbackQuery):
+    if call.from_user.id != ADMIN_ID:
+        return
+    async with aiosqlite.connect(DB_PATH) as db:
+        async with db.execute(
+            """
+            SELECT id, user_id, username, topic, urgency, format, request_text, source, created_at
+            FROM leads ORDER BY id DESC LIMIT 15
+            """
+        ) as cur:
+            rows = await cur.fetchall()
+
+    if not rows:
+        text = "📥 Заявок пока нет."
+    else:
+        parts = ["📥 <b>Последние заявки</b>\n"]
+        for r in rows:
+            lid, uid, uname, topic, urg, fmt, req, source, created = r
+            parts.append(
+                f"#{lid} | <code>{uid}</code> @{uname or '—'}\n"
+                f"{topic} · {urg} · {fmt}\n"
+                f"источник: {source or '—'} | {created[:16].replace('T', ' ')}\n"
+                f"{req[:180]}\n"
+            )
+        text = "\n".join(parts)
+
+    await safe_edit(
+        call.message,
+        text[:4000],
+        InlineKeyboardMarkup(inline_keyboard=[
+            [InlineKeyboardButton(text="↩️ Назад", callback_data="admin_panel")]
+        ]),
+    )
 
 
 @dp.callback_query(F.data == "admin_stats")
@@ -310,6 +735,13 @@ async def admin_stats(call: CallbackQuery):
             GROUP BY u.user_id ORDER BY COUNT(*) DESC LIMIT 20
         """, (f"{today}%",)) as c:
             horo_clicks = await c.fetchall()
+        async with db.execute(
+            "SELECT COUNT(*) FROM leads WHERE created_at LIKE ?",
+            (f"{today}%",)
+        ) as c:
+            leads_today = (await c.fetchone())[0]
+        async with db.execute("SELECT COUNT(*) FROM leads") as c:
+            leads_total = (await c.fetchone())[0]
 
     def fmt_users(rows):
         if not rows:
@@ -328,6 +760,7 @@ async def admin_stats(call: CallbackQuery):
     text = f"""📊 <b>Статистика</b>
 
 👥 Всего пользователей: <b>{total}</b>
+📥 Заявок сегодня: <b>{leads_today}</b> | всего: <b>{leads_total}</b>
 
 🆕 <b>Новые сегодня:</b>
 {fmt_users(new_users)}
@@ -340,7 +773,7 @@ async def admin_stats(call: CallbackQuery):
 
 🌟 <b>Гороскоп сегодня:</b>
 {fmt_clicks(horo_clicks)}"""
-    await call.message.edit_text(text, reply_markup=InlineKeyboardMarkup(inline_keyboard=[
+    await safe_edit(call.message, text, InlineKeyboardMarkup(inline_keyboard=[
         [InlineKeyboardButton(text="↩️ Назад", callback_data="admin_panel")]
     ]))
 
@@ -351,9 +784,10 @@ async def admin_broadcast(call: CallbackQuery, state: FSMContext):
     if call.from_user.id != ADMIN_ID:
         return
     await state.set_state(AdminStates.waiting_broadcast)
-    await call.message.edit_text(
+    await safe_edit(
+        call.message,
         "📢 Пришлите текст рассылки (можно с HTML).\n\nОтмена: /cancel",
-        reply_markup=InlineKeyboardMarkup(inline_keyboard=[
+        InlineKeyboardMarkup(inline_keyboard=[
             [InlineKeyboardButton(text="❌ Отмена", callback_data="admin_panel")]
         ])
     )
@@ -411,9 +845,10 @@ async def admin_delete_broadcast(call: CallbackQuery):
             rows = await cur.fetchall()
 
     if not rows:
-        return await call.message.edit_text(
+        return await safe_edit(
+            call.message,
             "Нет сохранённых рассылок.",
-            reply_markup=InlineKeyboardMarkup(inline_keyboard=[
+            InlineKeyboardMarkup(inline_keyboard=[
                 [InlineKeyboardButton(text="↩️ Назад", callback_data="admin_panel")]
             ])
         )
@@ -428,9 +863,10 @@ async def admin_delete_broadcast(call: CallbackQuery):
         )])
     buttons.append([InlineKeyboardButton(text="↩️ Назад", callback_data="admin_panel")])
 
-    await call.message.edit_text(
+    await safe_edit(
+        call.message,
         "🗑 <b>Выберите рассылку для удаления у всех пользователей:</b>",
-        reply_markup=InlineKeyboardMarkup(inline_keyboard=buttons)
+        InlineKeyboardMarkup(inline_keyboard=buttons)
     )
 
 
@@ -440,7 +876,7 @@ async def delete_selected_broadcast(call: CallbackQuery):
         return
 
     broadcast_id = int(call.data.replace("del_bc_", ""))
-    await call.message.edit_text(f"🗑 Удаляю рассылку #{broadcast_id}...")
+    await safe_edit(call.message, f"🗑 Удаляю рассылку #{broadcast_id}...")
 
     async with aiosqlite.connect(DB_PATH) as db:
         async with db.execute(
@@ -463,9 +899,10 @@ async def delete_selected_broadcast(call: CallbackQuery):
         await db.execute("DELETE FROM broadcasts WHERE id = ?", (broadcast_id,))
         await db.commit()
 
-    await call.message.edit_text(
+    await safe_edit(
+        call.message,
         f"✅ Рассылка #{broadcast_id} удалена\nУдалено сообщений: <b>{deleted}</b>",
-        reply_markup=admin_kb()
+        admin_kb()
     )
 
 
@@ -475,9 +912,10 @@ async def admin_schedule(call: CallbackQuery, state: FSMContext):
     if call.from_user.id != ADMIN_ID:
         return
     await state.set_state(AdminStates.waiting_schedule_text)
-    await call.message.edit_text(
+    await safe_edit(
+        call.message,
         "⏰ Пришлите текст отложенной рассылки:",
-        reply_markup=InlineKeyboardMarkup(inline_keyboard=[
+        InlineKeyboardMarkup(inline_keyboard=[
             [InlineKeyboardButton(text="❌ Отмена", callback_data="admin_panel")]
         ])
     )
@@ -556,33 +994,34 @@ async def tarot_section(call: CallbackQuery):
         [InlineKeyboardButton(text="🃏 Карта Дня", callback_data="card_of_day")],
         [InlineKeyboardButton(text="🌟 Гороскоп на сегодня", callback_data="horoscope")],
         [InlineKeyboardButton(text="✨ Мини-расклад (бесплатно)", callback_data="mini_spread_intro")],
+        [InlineKeyboardButton(text="📅 Аркан месяца — 399 ₽", callback_data="month_arcan")],
         [InlineKeyboardButton(text="💳 Заказать личный расклад", callback_data="order_spread")],
         [InlineKeyboardButton(text="🎂 Таро-профиль по дате рождения", callback_data="birth_profile")],
-        [InlineKeyboardButton(text="📅 Аркан месяца по дате рождения", callback_data="month_arcan")],
         [InlineKeyboardButton(text="↩️ В главное меню", callback_data="back_to_main")]
     ])
-    await call.message.edit_text("🔮 <b>Расклады Таро</b>", reply_markup=kb)
+    await safe_edit(call.message, "🔮 <b>Расклады Таро</b>", kb)
 
 
 @dp.callback_query(F.data == "psychology_section")
 async def psychology_section(call: CallbackQuery):
     kb = InlineKeyboardMarkup(inline_keyboard=[
         [InlineKeyboardButton(text="📋 Получить мини-гайд", callback_data="checklist")],
+        [InlineKeyboardButton(text="📝 Оставить заявку", callback_data="lead_start")],
         [InlineKeyboardButton(text="📅 Записаться на консультацию", callback_data="consultation")],
         [InlineKeyboardButton(text="↩️ В главное меню", callback_data="back_to_main")]
     ])
-    await call.message.edit_text("🧠 <b>Психология</b>", reply_markup=kb)
+    await safe_edit(call.message, "🧠 <b>Психология</b>", kb)
 
 
 @dp.callback_query(F.data == "card_of_day")
 async def send_card_of_day(call: CallbackQuery):
     await log_click(call.from_user.id, "card_of_day")
-    await call.message.edit_text("🃏 Загружаю Карту Дня...")
-    text = f"🃏 <b>Карта Дня</b>\n\n{get_card_of_the_day()}\n\nЕсли хочешь разобрать свою ситуацию глубже — напиши @taro_darinsight"
-    kb = InlineKeyboardMarkup(inline_keyboard=[
-        [InlineKeyboardButton(text="↩️ Назад", callback_data="tarot_section")]
-    ])
-    await call.message.edit_text(text, reply_markup=kb)
+    await safe_edit(call.message, "🃏 Загружаю Карту Дня...")
+    text = (
+        f"🃏 <b>Карта Дня</b>\n\n{get_card_of_the_day()}\n\n"
+        "Если откликнулось — оставь заявку или возьми Аркан месяца."
+    )
+    await safe_edit(call.message, text, after_value_kb("tarot_section"))
 
 
 @dp.callback_query(F.data == "horoscope")
@@ -590,9 +1029,10 @@ async def horoscope_menu(call: CallbackQuery):
     await log_click(call.from_user.id, "horoscope")
     kb = [[InlineKeyboardButton(text=name, callback_data=f"hor_{code}")] for code, name in zodiacs.items()]
     kb.append([InlineKeyboardButton(text="↩️ Назад", callback_data="tarot_section")])
-    await call.message.edit_text(
+    await safe_edit(
+        call.message,
         "🌟 <b>Гороскоп на сегодня</b>\nВыберите знак:",
-        reply_markup=InlineKeyboardMarkup(inline_keyboard=kb)
+        InlineKeyboardMarkup(inline_keyboard=kb)
     )
 
 
@@ -600,12 +1040,12 @@ async def horoscope_menu(call: CallbackQuery):
 async def send_horoscope(call: CallbackQuery):
     sign = call.data[4:]
     name = zodiacs.get(sign, sign)
-    await call.message.edit_text(f"🌟 Загружаю гороскоп для <b>{name}</b>...")
-    text = f"🌟 <b>Гороскоп — {name}</b>\n\n{get_horoscope(sign)}\n\nЕсли хочешь разобрать свою ситуацию глубже — напиши @taro_darinsight"
-    kb = InlineKeyboardMarkup(inline_keyboard=[
-        [InlineKeyboardButton(text="↩️ Назад", callback_data="horoscope")]
-    ])
-    await call.message.edit_text(text, reply_markup=kb)
+    await safe_edit(call.message, f"🌟 Загружаю гороскоп для <b>{name}</b>...")
+    text = (
+        f"🌟 <b>Гороскоп — {name}</b>\n\n{get_horoscope(sign)}\n\n"
+        "Если хочешь разобрать ситуацию глубже — оставь заявку."
+    )
+    await safe_edit(call.message, text, after_value_kb("horoscope"))
 
 
 @dp.callback_query(F.data == "mini_spread_intro")
@@ -619,7 +1059,7 @@ async def mini_spread_intro(call: CallbackQuery):
         [InlineKeyboardButton(text="🔮 Получить расклад", callback_data="mini_spread")],
         [InlineKeyboardButton(text="↩️ Назад", callback_data="tarot_section")]
     ])
-    await call.message.edit_text(text, reply_markup=kb)
+    await safe_edit(call.message, text, kb)
 
 
 @dp.callback_query(F.data == "mini_spread")
@@ -632,17 +1072,20 @@ async def mini_spread(call: CallbackQuery):
 
 {card['text']}
 
-Если хочешь разобрать свою ситуацию глубже — напиши @taro_darinsight"""
+Если откликнулось — следующий шаг ниже 👇"""
     kb = InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="📝 Оставить заявку", callback_data="lead_start")],
+        [InlineKeyboardButton(text="📅 Аркан месяца — 399 ₽", callback_data="month_arcan")],
         [InlineKeyboardButton(text="🔄 Ещё один расклад", callback_data="mini_spread")],
         [InlineKeyboardButton(text="↩️ Назад", callback_data="tarot_section")]
     ])
-    await call.message.edit_text(text, reply_markup=kb)
+    await safe_edit(call.message, text, kb)
 
 
 # ================= ПОЛНЫЕ ТЕКСТЫ УСЛУГ =================
 @dp.callback_query(F.data == "order_spread")
 async def order_spread(call: CallbackQuery):
+    await log_click(call.from_user.id, "order_spread")
     text = """🃏 <b>Заказать личный расклад</b>
 
 Привет! Я занимаюсь Таро уже 5 лет и смотрю на карты не как на магию, а как на мощный инструмент работы с бессознательным.
@@ -659,21 +1102,23 @@ async def order_spread(call: CallbackQuery):
 ❌ Не работаю с темами смерти, здоровья и беременности
 
 <b>Как это происходит:</b>
-1. Ты пишешь свой запрос
+1. Ты оставляешь заявку в боте
 2. Мы вместе уточняем ситуацию и подбираем подходящий расклад
 3. Оплачиваешь
 4. Я делаю расклад и присылаю тебе подробное аудио (60 минут)
 
 Готов погрузиться в настоящий психологический разбор через Таро?"""
     kb = InlineKeyboardMarkup(inline_keyboard=[
-        [InlineKeyboardButton(text="Записаться", url="https://t.me/taro_darinsight")],
+        [InlineKeyboardButton(text="📝 Оставить заявку", callback_data="lead_start")],
+        [InlineKeyboardButton(text="Написать в личку", url="https://t.me/taro_darinsight")],
         [InlineKeyboardButton(text="↩️ Назад", callback_data="tarot_section")]
     ])
-    await call.message.edit_text(text, reply_markup=kb)
+    await safe_edit(call.message, text, kb)
 
 
 @dp.callback_query(F.data == "birth_profile")
 async def birth_profile(call: CallbackQuery):
+    await log_click(call.from_user.id, "birth_profile")
     text = """🃏 <b>Таро-профиль по дате рождения за 5475 ₽</b>
 
 Персональный психологический портрет на 8–10 страниц в красивом PDF.
@@ -690,16 +1135,18 @@ async def birth_profile(call: CallbackQuery):
 • Практические рекомендации
 • Вопросы для саморефлексии и дальнейшей работы
 
-Пришлите дату рождения после оплаты — и я подготовлю ваш персональный профиль."""
+Оставь заявку — и мы согласуем оплату и дату рождения."""
     kb = InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="📝 Оставить заявку", callback_data="lead_start")],
         [InlineKeyboardButton(text="Написать", url="https://t.me/taro_darinsight")],
         [InlineKeyboardButton(text="↩️ Назад", callback_data="tarot_section")]
     ])
-    await call.message.edit_text(text, reply_markup=kb)
+    await safe_edit(call.message, text, kb)
 
 
 @dp.callback_query(F.data == "month_arcan")
 async def month_arcan(call: CallbackQuery):
+    await log_click(call.from_user.id, "month_arcan")
     text = """🃏 <b>Аркан Месяца по дате рождения — 399 ₽</b>
 
 Аркан Месяца — твой персональный архетип на текущий месяц.
@@ -719,28 +1166,32 @@ async def month_arcan(call: CallbackQuery):
 Объём: 3–5 страниц — удобно читать за один раз и возвращаться к нему в течение месяца.
 Срок подготовки: в течение 24 часов после оплаты и получения даты рождения."""
     kb = InlineKeyboardMarkup(inline_keyboard=[
-        [InlineKeyboardButton(text="Заказать", url="https://t.me/taro_darinsight")],
+        [InlineKeyboardButton(text="📝 Оставить заявку на Аркан", callback_data="lead_start")],
+        [InlineKeyboardButton(text="Заказать в личку", url="https://t.me/taro_darinsight")],
         [InlineKeyboardButton(text="↩️ Назад", callback_data="tarot_section")]
     ])
-    await call.message.edit_text(text, reply_markup=kb)
+    await safe_edit(call.message, text, kb)
 
 
 @dp.callback_query(F.data == "checklist")
 async def checklist(call: CallbackQuery):
+    await log_click(call.from_user.id, "checklist")
     text = """📋 <b>Получить мини-гайд</b>
 
 Бесплатный мини-гайд «Тревога под контролем» 📘🕊
 
-"""
+Забери гайд — и если откликнется, оставь заявку на разбор."""
     kb = InlineKeyboardMarkup(inline_keyboard=[
         [InlineKeyboardButton(text="Получить мини-гайд", url="https://t.me/darinsight_psy/43")],
+        [InlineKeyboardButton(text="📝 Оставить заявку", callback_data="lead_start")],
         [InlineKeyboardButton(text="↩️ Назад", callback_data="psychology_section")]
     ])
-    await call.message.edit_text(text, reply_markup=kb)
+    await safe_edit(call.message, text, kb)
 
 
 @dp.callback_query(F.data == "consultation")
 async def consultation(call: CallbackQuery):
+    await log_click(call.from_user.id, "consultation")
     text = """🪴 <b>Записаться на консультацию</b>
 
 Привет, я Дарья — психолог, гештальт-терапевт.
@@ -773,10 +1224,11 @@ async def consultation(call: CallbackQuery):
 
 Регулярно прохожу супервизии, дополнительное обучение и участвую в профессиональных конференциях."""
     kb = InlineKeyboardMarkup(inline_keyboard=[
-        [InlineKeyboardButton(text="Записаться", url="https://t.me/taro_darinsight")],
+        [InlineKeyboardButton(text="📝 Оставить заявку", callback_data="lead_start")],
+        [InlineKeyboardButton(text="Написать в личку", url="https://t.me/taro_darinsight")],
         [InlineKeyboardButton(text="↩️ Назад", callback_data="psychology_section")]
     ])
-    await call.message.edit_text(text, reply_markup=kb)
+    await safe_edit(call.message, text, kb)
 
 
 @dp.callback_query(F.data == "about")
@@ -794,7 +1246,7 @@ async def about(call: CallbackQuery):
 Я очень люблю свою работу и подхожу к ней с большой заботой. Здесь нет резких «пробиваний» и травматичных разборок — только уважение к вашему темпу, поддержка и постепенное движение к изменениям.
 
 В этом боте вы можете:
-• Записаться на психологическую консультацию
+• Оставить заявку на консультацию или расклад
 • Заказать личный расклад Таро
 • Получить Таро-профиль по дате рождения
 • Получить Аркан Месяца
@@ -802,51 +1254,81 @@ async def about(call: CallbackQuery):
 
 Если вы здесь — значит, уже сделали важный шаг к себе. Я рада быть рядом на этом пути ✨"""
     kb = InlineKeyboardMarkup(inline_keyboard=[
-        [InlineKeyboardButton(text="Спросить", url="https://t.me/taro_darinsight")],
+        [InlineKeyboardButton(text="📝 Оставить заявку", callback_data="lead_start")],
+        [InlineKeyboardButton(text="Спросить в личку", url="https://t.me/taro_darinsight")],
         [InlineKeyboardButton(text="↩️ В главное меню", callback_data="back_to_main")]
     ])
-    await call.message.edit_text(text, reply_markup=kb)
+    await safe_edit(call.message, text, kb)
 
 
 @dp.callback_query(F.data == "back_to_main")
-async def back_to_main(call: CallbackQuery):
-    await main_menu(call.message)
+async def back_to_main(call: CallbackQuery, state: FSMContext):
+    await state.clear()
+    await show_main_menu(call.message, call.from_user.id, edit=True)
+    await call.answer()
 
 
 @dp.callback_query(F.data == "check_sub")
 async def check_sub(call: CallbackQuery):
     if await check_subscriptions(call.from_user.id):
         await call.message.edit_text("✅ <b>Подписка подтверждена!</b>\nДобро пожаловать ❤️")
-        await main_menu(call.message)
+        await after_subscribe_flow(call.message, call.from_user.id, edit=False)
     else:
         await call.answer("❌ Вы ещё не подписаны на все каналы!", show_alert=True)
 
 
-@dp.message(Command("start"))
-async def start(message: Message):
-    await add_user(message.from_user.id, message.from_user.username, message.from_user.first_name)
-    
+@dp.message(CommandStart())
+async def start(message: Message, command: CommandObject, state: FSMContext):
+    await state.clear()
+    payload = (command.args or "").strip()
+    source = payload if payload in REEL_LANDINGS or payload.startswith("rels_") else (payload or None)
+
+    await add_user(
+        message.from_user.id,
+        message.from_user.username,
+        message.from_user.first_name,
+        source=source if source else None,
+    )
+    if source:
+        await set_user_source(message.from_user.id, source)
+        await log_click(message.from_user.id, f"start_{source}")
+
     # Убираем старую reply-клавиатуру
-    await message.answer(".", reply_markup=ReplyKeyboardRemove())
+    cleaner = await message.answer(".", reply_markup=ReplyKeyboardRemove())
+    try:
+        await cleaner.delete()
+    except Exception:
+        pass
     try:
         await message.delete()
-    except:
+    except Exception:
         pass
-    
-    if await check_subscriptions(message.from_user.id):
-        await main_menu(message)
+
+    subscribed = await check_subscriptions(message.from_user.id)
+
+    if not subscribed:
+        if source in REEL_LANDINGS:
+            welcome = REEL_LANDINGS[source]["welcome"]
+        else:
+            welcome = (
+                "👋 <b>Добро пожаловать в бот Таро и Психологии от Дарьи!</b>\n\n"
+                "Для доступа к контенту подпишитесь на два канала:"
+            )
+        await message.answer(welcome, reply_markup=get_subscribe_keyboard())
+        return
+
+    # Уже подписан
+    if source in REEL_LANDINGS:
+        await deliver_reel_gift(message, message.from_user.id, source, edit=False)
     else:
-        await message.answer(
-            "👋 <b>Добро пожаловать в бот Таро и Психологии от Дарьи!</b>\n\n"
-            "Для доступа к контенту подпишитесь на два канала:",
-            reply_markup=get_subscribe_keyboard()
-        )
+        await show_main_menu(message, message.from_user.id, edit=False)
 
 
 @dp.message(Command("cancel"))
 async def cancel(message: Message, state: FSMContext):
     await state.clear()
     await message.answer("Отменено")
+    await show_main_menu(message, message.from_user.id, edit=False)
 
 
 @dp.message(Command("admin"))
@@ -870,9 +1352,10 @@ async def on_startup():
 async def main():
     logging.basicConfig(level=logging.INFO)
     await on_startup()
-    print("🤖 Бот с админ-панелью запущен")
+    print("🤖 Бот с воронкой рилсов и заявками запущен")
     await dp.start_polling(bot)
 
 
 if __name__ == "__main__":
     asyncio.run(main())
+
