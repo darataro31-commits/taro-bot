@@ -1,6 +1,6 @@
-aiogram
-beautifulsoup4
-requests
-python-dotenv
-aiosqlite
-apscheduler
+aiogram>=3.4,<4
+aiosqlite>=0.19
+apscheduler>=3.10
+beautifulsoup4>=4.12
+python-dotenv>=1.0
+requests>=2.31
