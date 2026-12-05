@@ -1271,6 +1271,7 @@ async def back_to_main(call: CallbackQuery, state: FSMContext):
 @dp.callback_query(F.data == "check_sub")
 async def check_sub(call: CallbackQuery):
     if await check_subscriptions(call.from_user.id):
+        await call.answer()
         await call.message.edit_text("✅ <b>Подписка подтверждена!</b>\nДобро пожаловать ❤️")
         await after_subscribe_flow(call.message, call.from_user.id, edit=False)
     else:
@@ -1358,4 +1359,3 @@ async def main():
 
 if __name__ == "__main__":
     asyncio.run(main())
-
