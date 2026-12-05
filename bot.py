@@ -34,6 +34,7 @@ if not BOT_TOKEN:
 
 CHANNELS = ["@darinsight_psy", "@darinsight"]
 DB_PATH = "bot_data.db"
+MINI_SPREAD_DAILY_LIMIT = 3  # бесплатных мини-раскладов в сутки
 
 bot = Bot(token=BOT_TOKEN, default=DefaultBotProperties(parse_mode="HTML"))
 dp = Dispatcher(storage=MemoryStorage())
@@ -47,10 +48,16 @@ class AdminStates(StatesGroup):
 
 
 class LeadStates(StatesGroup):
+    # расклад
     topic = State()
     urgency = State()
-    format_choice = State()
     request_text = State()
+    # аркан месяца
+    arcan_birthdate = State()
+    # психология / консультация
+    consult_topic = State()
+    consult_format = State()
+    consult_text = State()
 
 
 # ================= РИЛС-ВОРОНКИ =================
@@ -211,6 +218,25 @@ async def log_click(user_id: int, button: str):
         await db.commit()
 
 
+async def count_clicks_today(user_id: int, button: str) -> int:
+    today = datetime.now().strftime("%Y-%m-%d")
+    async with aiosqlite.connect(DB_PATH) as db:
+        async with db.execute(
+            """
+            SELECT COUNT(*) FROM clicks
+            WHERE user_id = ? AND button = ? AND clicked_at LIKE ?
+            """,
+            (user_id, button, f"{today}%"),
+        ) as cur:
+            row = await cur.fetchone()
+            return int(row[0]) if row else 0
+
+
+async def mini_spread_remaining(user_id: int) -> int:
+    used = await count_clicks_today(user_id, "mini_spread")
+    return max(0, MINI_SPREAD_DAILY_LIMIT - used)
+
+
 async def save_lead(
     user_id: int,
     username: str | None,
@@ -267,9 +293,9 @@ def get_subscribe_keyboard():
 
 
 def after_value_kb(back_callback: str = "tarot_section"):
-    """CTA после бесплатной ценности — заявка / оффер / назад."""
+    """CTA после бесплатной ценности — заявка на расклад / оффер / назад."""
     return InlineKeyboardMarkup(inline_keyboard=[
-        [InlineKeyboardButton(text="📝 Оставить заявку", callback_data="lead_start")],
+        [InlineKeyboardButton(text="📝 Заявка на расклад", callback_data="lead_reading")],
         [InlineKeyboardButton(text="📅 Аркан месяца — 399 ₽", callback_data="month_arcan")],
         [InlineKeyboardButton(text="↩️ Назад", callback_data=back_callback)]
     ])
@@ -277,9 +303,19 @@ def after_value_kb(back_callback: str = "tarot_section"):
 
 def reel_gift_kb():
     return InlineKeyboardMarkup(inline_keyboard=[
-        [InlineKeyboardButton(text="📝 Оставить заявку", callback_data="lead_start")],
+        [InlineKeyboardButton(text="📝 Заявка на расклад", callback_data="lead_reading")],
         [InlineKeyboardButton(text="📅 Аркан месяца — 399 ₽", callback_data="month_arcan")],
         [InlineKeyboardButton(text="🎴 В главное меню", callback_data="back_to_main")]
+    ])
+
+
+def lead_chooser_kb():
+    """Выбор типа заявки с главного меню."""
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="🎧 Аудио-расклад · от 2500 ₽", callback_data="lead_reading")],
+        [InlineKeyboardButton(text="📅 Аркан месяца — 399 ₽", callback_data="lead_arcan")],
+        [InlineKeyboardButton(text="🪴 Консультация · от 3000 ₽", callback_data="lead_consult")],
+        [InlineKeyboardButton(text="❌ Отмена", callback_data="back_to_main")]
     ])
 
 
@@ -420,7 +456,7 @@ async def safe_edit(message: Message, text: str, reply_markup=None):
 
 def main_menu_kb(user_id: int) -> InlineKeyboardMarkup:
     kb = InlineKeyboardMarkup(inline_keyboard=[
-        [InlineKeyboardButton(text="📝 Оставить заявку", callback_data="lead_start")],
+        [InlineKeyboardButton(text="📝 Оставить заявку", callback_data="lead_chooser")],
         [InlineKeyboardButton(text="📅 Аркан месяца — 399 ₽", callback_data="month_arcan")],
         [InlineKeyboardButton(text="🔮 Расклады Таро", callback_data="tarot_section")],
         [InlineKeyboardButton(text="🧠 Психология", callback_data="psychology_section")],
@@ -484,32 +520,44 @@ async def main_menu(message: Message):
     await show_main_menu(message, message.chat.id, edit=False)
 
 
-# ================= ЗАЯВКА (КВИЗ) =================
-def lead_topic_kb():
+# ================= ЗАЯВКИ (РАЗНЫЕ ПОТОКИ) =================
+def lead_topic_kb(cancel_cb: str = "back_to_main"):
     return InlineKeyboardMarkup(inline_keyboard=[
         [InlineKeyboardButton(text="💕 Отношения", callback_data="lead_topic_otnosheniya")],
         [InlineKeyboardButton(text="🕊 Тревога / состояние", callback_data="lead_topic_trevoga")],
         [InlineKeyboardButton(text="🧭 Выбор / решение", callback_data="lead_topic_vybor")],
         [InlineKeyboardButton(text="✨ Другое", callback_data="lead_topic_other")],
-        [InlineKeyboardButton(text="❌ Отмена", callback_data="back_to_main")]
+        [InlineKeyboardButton(text="❌ Отмена", callback_data=cancel_cb)]
     ])
 
 
-def lead_urgency_kb():
+def lead_urgency_kb(cancel_cb: str = "back_to_main"):
     return InlineKeyboardMarkup(inline_keyboard=[
         [InlineKeyboardButton(text="⚡️ Сегодня–завтра", callback_data="lead_urg_soon")],
         [InlineKeyboardButton(text="📅 На этой неделе", callback_data="lead_urg_week")],
         [InlineKeyboardButton(text="🌤 Просто узнать", callback_data="lead_urg_later")],
-        [InlineKeyboardButton(text="❌ Отмена", callback_data="back_to_main")]
+        [InlineKeyboardButton(text="❌ Отмена", callback_data=cancel_cb)]
     ])
 
 
-def lead_format_kb():
+def consult_topic_kb():
     return InlineKeyboardMarkup(inline_keyboard=[
-        [InlineKeyboardButton(text="🎧 Аудио-расклад", callback_data="lead_fmt_audio")],
-        [InlineKeyboardButton(text="📅 Аркан месяца — 399 ₽", callback_data="lead_fmt_arcan")],
-        [InlineKeyboardButton(text="🪴 Консультация", callback_data="lead_fmt_consult")],
-        [InlineKeyboardButton(text="❌ Отмена", callback_data="back_to_main")]
+        [InlineKeyboardButton(text="🕊 Тревога / паника", callback_data="c_topic_trevoga")],
+        [InlineKeyboardButton(text="💕 Отношения", callback_data="c_topic_otnosheniya")],
+        [InlineKeyboardButton(text="🪞 Самооценка / смысл", callback_data="c_topic_self")],
+        [InlineKeyboardButton(text="✨ Другое", callback_data="c_topic_other")],
+        [InlineKeyboardButton(text="❌ Отмена", callback_data="psychology_section")]
+    ])
+
+
+def consult_format_kb():
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="50 мин — 3000 ₽", callback_data="c_fmt_one")],
+        [InlineKeyboardButton(text="100 мин — 6000 ₽", callback_data="c_fmt_double")],
+        [InlineKeyboardButton(text="Кратко · 1–5 сессий", callback_data="c_fmt_short")],
+        [InlineKeyboardButton(text="Долгосрочная терапия", callback_data="c_fmt_long")],
+        [InlineKeyboardButton(text="🌤 Пока просто узнать", callback_data="c_fmt_info")],
+        [InlineKeyboardButton(text="❌ Отмена", callback_data="psychology_section")]
     ])
 
 
@@ -524,22 +572,76 @@ URGENCY_LABELS = {
     "week": "На этой неделе",
     "later": "Просто узнать",
 }
-FORMAT_LABELS = {
-    "audio": "Аудио-расклад",
-    "arcan": "Аркан месяца — 399 ₽",
-    "consult": "Консультация",
+CONSULT_TOPIC_LABELS = {
+    "trevoga": "Тревога / паника",
+    "otnosheniya": "Отношения",
+    "self": "Самооценка / смысл",
+    "other": "Другое",
+}
+CONSULT_FORMAT_LABELS = {
+    "one": "50 мин — 3000 ₽",
+    "double": "100 мин — 6000 ₽",
+    "short": "Кратко · 1–5 сессий",
+    "long": "Долгосрочная терапия",
+    "info": "Пока просто узнать",
 }
 
 
-@dp.callback_query(F.data == "lead_start")
-async def lead_start(call: CallbackQuery, state: FSMContext):
-    await log_click(call.from_user.id, "lead_start")
+async def notify_admin_lead(lead_id: int, user, source: str | None, data: dict, request_text: str):
+    if not ADMIN_ID:
+        return
+    uname = f"@{user.username}" if user.username else "—"
+    try:
+        await bot.send_message(
+            ADMIN_ID,
+            (
+                f"🆕 <b>Новая заявка #{lead_id}</b>\n\n"
+                f"👤 <code>{user.id}</code> {uname} ({user.first_name or '—'})\n"
+                f"📣 Источник: <b>{source or 'прямой /start'}</b>\n"
+                f"🎯 Тема: {data.get('topic', '—')}\n"
+                f"⏱ Срочность: {data.get('urgency', '—')}\n"
+                f"📦 Формат: {data.get('format_choice', '—')}\n"
+                f"💬 Запрос: {request_text}"
+            ),
+        )
+    except Exception:
+        logging.exception("Не удалось отправить заявку админу")
+
+
+async def finish_lead_message(message: Message, lead_id: int, extra_kb=None):
+    kb = extra_kb or InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="🎴 В меню", callback_data="back_to_main")]
+    ])
+    await message.answer(
+        f"✅ <b>Заявка #{lead_id} отправлена!</b>\n\n"
+        "Я увидела её и скоро отвечу.",
+        reply_markup=kb,
+    )
+
+
+@dp.callback_query(F.data == "lead_chooser")
+async def lead_chooser(call: CallbackQuery, state: FSMContext):
     await state.clear()
+    await log_click(call.from_user.id, "lead_chooser")
+    await safe_edit(
+        call.message,
+        "📝 <b>Какую заявку оставить?</b>",
+        lead_chooser_kb(),
+    )
+    await call.answer()
+
+
+# ---------- РАСКЛАД ----------
+@dp.callback_query(F.data.in_({"lead_reading", "lead_start"}))
+async def lead_reading(call: CallbackQuery, state: FSMContext):
+    await log_click(call.from_user.id, "lead_reading")
+    await state.clear()
+    await state.update_data(format_choice="Аудио-расклад", flow="reading")
     await state.set_state(LeadStates.topic)
     await safe_edit(
         call.message,
-        "📝 <b>Заявка</b>\n\nШаг 1/3 — что сейчас больше всего беспокоит?",
-        lead_topic_kb(),
+        "🎧 <b>Заявка на аудио-расклад</b> · от 2500 ₽\n\nШаг 1/3 — какая тема?",
+        lead_topic_kb("tarot_section"),
     )
     await call.answer()
 
@@ -551,8 +653,8 @@ async def lead_topic(call: CallbackQuery, state: FSMContext):
     await state.set_state(LeadStates.urgency)
     await safe_edit(
         call.message,
-        "📝 <b>Заявка</b>\n\nШаг 2/3 — как срочно нужен ответ?",
-        lead_urgency_kb(),
+        "🎧 <b>Заявка на аудио-расклад</b>\n\nШаг 2/3 — как срочно?",
+        lead_urgency_kb("tarot_section"),
     )
     await call.answer()
 
@@ -561,36 +663,14 @@ async def lead_topic(call: CallbackQuery, state: FSMContext):
 async def lead_urgency(call: CallbackQuery, state: FSMContext):
     key = call.data.replace("lead_urg_", "")
     await state.update_data(urgency=URGENCY_LABELS.get(key, key))
-    await state.set_state(LeadStates.format_choice)
-    await safe_edit(
-        call.message,
-        "📝 <b>Заявка</b>\n\nШаг 3/3 — какой формат тебе ближе?",
-        lead_format_kb(),
-    )
-    await call.answer()
-
-
-@dp.callback_query(F.data.startswith("lead_fmt_"), LeadStates.format_choice)
-async def lead_format(call: CallbackQuery, state: FSMContext):
-    key = call.data.replace("lead_fmt_", "")
-    fmt = FORMAT_LABELS.get(key, key)
-    await state.update_data(format_choice=fmt)
-
-    # Аркан месяца — сразу на карточку услуги
-    if key == "arcan":
-        await state.clear()
-        await call.answer()
-        await month_arcan(call)
-        return
-
     await state.set_state(LeadStates.request_text)
     await safe_edit(
         call.message,
-        "✍️ Коротко опиши запрос одним–двумя предложениями.\n\n"
-        "Можно просто: «хочу разобрать отношения» / «тревога и не знаю, с чего начать».\n\n"
+        "🎧 <b>Заявка на аудио-расклад</b>\n\n"
+        "Шаг 3/3 — коротко опиши запрос (1–2 предложения).\n\n"
         "Отмена: /cancel",
         InlineKeyboardMarkup(inline_keyboard=[
-            [InlineKeyboardButton(text="❌ Отмена", callback_data="back_to_main")]
+            [InlineKeyboardButton(text="❌ Отмена", callback_data="tarot_section")]
         ]),
     )
     await call.answer()
@@ -612,40 +692,168 @@ async def lead_request_text(message: Message, state: FSMContext):
         source=source,
         topic=data.get("topic", "—"),
         urgency=data.get("urgency", "—"),
-        format_choice=data.get("format_choice", "—"),
+        format_choice=data.get("format_choice", "Аудио-расклад"),
         request_text=request_text,
     )
-    await log_click(message.from_user.id, "lead_submitted")
+    await log_click(message.from_user.id, "lead_submitted_reading")
     await state.clear()
-
-    await message.answer(
-        "✅ <b>Заявка отправлена!</b>\n\n"
-        "Я увидела её и скоро отвечу здесь или в личных сообщениях.\n"
-        "Пока можешь вернуться в меню или посмотреть Аркан месяца.",
-        reply_markup=InlineKeyboardMarkup(inline_keyboard=[
-            [InlineKeyboardButton(text="📅 Аркан месяца — 399 ₽", callback_data="month_arcan")],
+    await finish_lead_message(
+        message,
+        lead_id,
+        InlineKeyboardMarkup(inline_keyboard=[
             [InlineKeyboardButton(text="🎴 В меню", callback_data="back_to_main")]
         ]),
     )
+    await notify_admin_lead(lead_id, message.from_user, source, data, request_text)
 
-    if ADMIN_ID:
-        uname = f"@{message.from_user.username}" if message.from_user.username else "—"
-        try:
-            await bot.send_message(
-                ADMIN_ID,
-                (
-                    f"🆕 <b>Новая заявка #{lead_id}</b>\n\n"
-                    f"👤 <code>{message.from_user.id}</code> {uname} "
-                    f"({message.from_user.first_name or '—'})\n"
-                    f"📣 Источник: <b>{source or 'прямой /start'}</b>\n"
-                    f"🎯 Тема: {data.get('topic', '—')}\n"
-                    f"⏱ Срочность: {data.get('urgency', '—')}\n"
-                    f"📦 Формат: {data.get('format_choice', '—')}\n"
-                    f"💬 Запрос: {request_text}"
-                ),
-            )
-        except Exception:
-            logging.exception("Не удалось отправить заявку админу")
+
+# ---------- АРКАН МЕСЯЦА ----------
+@dp.callback_query(F.data == "lead_arcan")
+async def lead_arcan(call: CallbackQuery, state: FSMContext):
+    await log_click(call.from_user.id, "lead_arcan")
+    await state.clear()
+    await state.update_data(
+        topic="Аркан месяца",
+        urgency="После оплаты / дата рождения",
+        format_choice="Аркан месяца — 399 ₽",
+        flow="arcan",
+    )
+    await state.set_state(LeadStates.arcan_birthdate)
+    await safe_edit(
+        call.message,
+        "📅 <b>Заявка на Аркан месяца — 399 ₽</b>\n\n"
+        "Напиши дату рождения в формате:\n"
+        "<code>ДД.ММ.ГГГГ</code>\n\n"
+        "Пример: <code>14.03.1995</code>\n\n"
+        "После заявки я пришлю реквизиты / ссылку на оплату.\n"
+        "Отмена: /cancel",
+        InlineKeyboardMarkup(inline_keyboard=[
+            [InlineKeyboardButton(text="❌ Отмена", callback_data="month_arcan")]
+        ]),
+    )
+    await call.answer()
+
+
+@dp.message(LeadStates.arcan_birthdate)
+async def lead_arcan_birthdate(message: Message, state: FSMContext):
+    raw = (message.text or "").strip()
+    try:
+        birth = datetime.strptime(raw, "%d.%m.%Y")
+        if birth.year < 1930 or birth > datetime.now():
+            raise ValueError("range")
+    except ValueError:
+        await message.answer(
+            "Не поняла дату. Пришли в формате <code>ДД.ММ.ГГГГ</code>\n"
+            "Пример: <code>14.03.1995</code>"
+        )
+        return
+
+    data = await state.get_data()
+    source = await get_user_source(message.from_user.id)
+    request_text = f"Дата рождения: {raw}"
+    lead_id = await save_lead(
+        user_id=message.from_user.id,
+        username=message.from_user.username,
+        first_name=message.from_user.first_name,
+        source=source,
+        topic=data.get("topic", "Аркан месяца"),
+        urgency=data.get("urgency", "—"),
+        format_choice=data.get("format_choice", "Аркан месяца — 399 ₽"),
+        request_text=request_text,
+    )
+    await log_click(message.from_user.id, "lead_submitted_arcan")
+    await state.clear()
+    await message.answer(
+        f"✅ <b>Заявка на Аркан месяца #{lead_id} принята!</b>\n\n"
+        f"Дата рождения: <b>{raw}</b>\n\n"
+        "Скоро пришлю, как оплатить. PDF будет в течение 24 часов после оплаты.",
+        reply_markup=InlineKeyboardMarkup(inline_keyboard=[
+            [InlineKeyboardButton(text="🎴 В меню", callback_data="back_to_main")]
+        ]),
+    )
+    await notify_admin_lead(lead_id, message.from_user, source, data, request_text)
+
+
+# ---------- ПСИХОЛОГИЯ / КОНСУЛЬТАЦИЯ ----------
+@dp.callback_query(F.data == "lead_consult")
+async def lead_consult(call: CallbackQuery, state: FSMContext):
+    await log_click(call.from_user.id, "lead_consult")
+    await state.clear()
+    await state.update_data(flow="consult")
+    await state.set_state(LeadStates.consult_topic)
+    await safe_edit(
+        call.message,
+        "🪴 <b>Заявка на консультацию</b>\n"
+        "50 мин — 3000 ₽ · 100 мин — 6000 ₽\n\n"
+        "Шаг 1/3 — с чем хочешь поработать?",
+        consult_topic_kb(),
+    )
+    await call.answer()
+
+
+@dp.callback_query(F.data.startswith("c_topic_"), LeadStates.consult_topic)
+async def consult_topic(call: CallbackQuery, state: FSMContext):
+    key = call.data.replace("c_topic_", "")
+    await state.update_data(topic=CONSULT_TOPIC_LABELS.get(key, key))
+    await state.set_state(LeadStates.consult_format)
+    await safe_edit(
+        call.message,
+        "🪴 <b>Заявка на консультацию</b>\n\nШаг 2/3 — какой формат ближе?",
+        consult_format_kb(),
+    )
+    await call.answer()
+
+
+@dp.callback_query(F.data.startswith("c_fmt_"), LeadStates.consult_format)
+async def consult_format(call: CallbackQuery, state: FSMContext):
+    key = call.data.replace("c_fmt_", "")
+    await state.update_data(
+        format_choice=CONSULT_FORMAT_LABELS.get(key, key),
+        urgency="По записи",
+    )
+    await state.set_state(LeadStates.consult_text)
+    await safe_edit(
+        call.message,
+        "🪴 <b>Заявка на консультацию</b>\n\n"
+        "Шаг 3/3 — коротко опиши запрос (можно парой предложений).\n\n"
+        "Отмена: /cancel",
+        InlineKeyboardMarkup(inline_keyboard=[
+            [InlineKeyboardButton(text="❌ Отмена", callback_data="psychology_section")]
+        ]),
+    )
+    await call.answer()
+
+
+@dp.message(LeadStates.consult_text)
+async def consult_text(message: Message, state: FSMContext):
+    data = await state.get_data()
+    request_text = (message.text or "").strip()
+    if len(request_text) < 3:
+        await message.answer("Напиши чуть подробнее — хотя бы несколько слов.")
+        return
+
+    source = await get_user_source(message.from_user.id)
+    lead_id = await save_lead(
+        user_id=message.from_user.id,
+        username=message.from_user.username,
+        first_name=message.from_user.first_name,
+        source=source,
+        topic=data.get("topic", "—"),
+        urgency=data.get("urgency", "По записи"),
+        format_choice=data.get("format_choice", "Консультация"),
+        request_text=request_text,
+    )
+    await log_click(message.from_user.id, "lead_submitted_consult")
+    await state.clear()
+    await finish_lead_message(
+        message,
+        lead_id,
+        InlineKeyboardMarkup(inline_keyboard=[
+            [InlineKeyboardButton(text="🧠 В психологию", callback_data="psychology_section")],
+            [InlineKeyboardButton(text="🎴 В меню", callback_data="back_to_main")]
+        ]),
+    )
+    await notify_admin_lead(lead_id, message.from_user, source, data, request_text)
 
 
 # ================= АДМИН-ПАНЕЛЬ =================
@@ -990,27 +1198,44 @@ async def do_scheduled_broadcast(text: str):
 # ================= РАЗДЕЛЫ =================
 @dp.callback_query(F.data == "tarot_section")
 async def tarot_section(call: CallbackQuery):
+    left = await mini_spread_remaining(call.from_user.id)
     kb = InlineKeyboardMarkup(inline_keyboard=[
-        [InlineKeyboardButton(text="🃏 Карта Дня", callback_data="card_of_day")],
-        [InlineKeyboardButton(text="🌟 Гороскоп на сегодня", callback_data="horoscope")],
-        [InlineKeyboardButton(text="✨ Мини-расклад (бесплатно)", callback_data="mini_spread_intro")],
+        [InlineKeyboardButton(text="🃏 Карта Дня · бесплатно", callback_data="card_of_day")],
+        [InlineKeyboardButton(text="🌟 Гороскоп · бесплатно", callback_data="horoscope")],
+        [InlineKeyboardButton(
+            text=f"✨ Мини-расклад · бесплатно ({left}/{MINI_SPREAD_DAILY_LIMIT})",
+            callback_data="mini_spread_intro"
+        )],
         [InlineKeyboardButton(text="📅 Аркан месяца — 399 ₽", callback_data="month_arcan")],
-        [InlineKeyboardButton(text="💳 Заказать личный расклад", callback_data="order_spread")],
-        [InlineKeyboardButton(text="🎂 Таро-профиль по дате рождения", callback_data="birth_profile")],
+        [InlineKeyboardButton(text="💳 Личный расклад · от 2500 ₽", callback_data="order_spread")],
+        [InlineKeyboardButton(text="🎂 Таро-профиль — 5475 ₽", callback_data="birth_profile")],
         [InlineKeyboardButton(text="↩️ В главное меню", callback_data="back_to_main")]
     ])
-    await safe_edit(call.message, "🔮 <b>Расклады Таро</b>", kb)
+    await safe_edit(
+        call.message,
+        "🔮 <b>Расклады Таро</b>\n\n"
+        "Бесплатно: карта дня, гороскоп и мини-расклад "
+        f"(до {MINI_SPREAD_DAILY_LIMIT} раз в день).\n"
+        "Глубже — через заявку или Аркан месяца.",
+        kb,
+    )
 
 
 @dp.callback_query(F.data == "psychology_section")
-async def psychology_section(call: CallbackQuery):
+async def psychology_section(call: CallbackQuery, state: FSMContext):
+    await state.clear()
     kb = InlineKeyboardMarkup(inline_keyboard=[
-        [InlineKeyboardButton(text="📋 Получить мини-гайд", callback_data="checklist")],
-        [InlineKeyboardButton(text="📝 Оставить заявку", callback_data="lead_start")],
-        [InlineKeyboardButton(text="📅 Записаться на консультацию", callback_data="consultation")],
+        [InlineKeyboardButton(text="📋 Получить мини-гайд · бесплатно", callback_data="checklist")],
+        [InlineKeyboardButton(text="📝 Заявка на консультацию", callback_data="lead_consult")],
+        [InlineKeyboardButton(text="📅 Подробнее · от 3000 ₽", callback_data="consultation")],
         [InlineKeyboardButton(text="↩️ В главное меню", callback_data="back_to_main")]
     ])
-    await safe_edit(call.message, "🧠 <b>Психология</b>", kb)
+    await safe_edit(
+        call.message,
+        "🧠 <b>Психология</b>\n\n"
+        "Консультация: 50 мин — <b>3000 ₽</b> · 100 мин — <b>6000 ₽</b>",
+        kb,
+    )
 
 
 @dp.callback_query(F.data == "card_of_day")
@@ -1018,8 +1243,8 @@ async def send_card_of_day(call: CallbackQuery):
     await log_click(call.from_user.id, "card_of_day")
     await safe_edit(call.message, "🃏 Загружаю Карту Дня...")
     text = (
-        f"🃏 <b>Карта Дня</b>\n\n{get_card_of_the_day()}\n\n"
-        "Если откликнулось — оставь заявку или возьми Аркан месяца."
+        f"🃏 <b>Карта Дня</b> · бесплатно\n\n{get_card_of_the_day()}\n\n"
+        "Если откликнулось — оставь заявку на расклад или возьми Аркан месяца."
     )
     await safe_edit(call.message, text, after_value_kb("tarot_section"))
 
@@ -1031,7 +1256,7 @@ async def horoscope_menu(call: CallbackQuery):
     kb.append([InlineKeyboardButton(text="↩️ Назад", callback_data="tarot_section")])
     await safe_edit(
         call.message,
-        "🌟 <b>Гороскоп на сегодня</b>\nВыберите знак:",
+        "🌟 <b>Гороскоп на сегодня</b> · бесплатно\nВыберите знак:",
         InlineKeyboardMarkup(inline_keyboard=kb)
     )
 
@@ -1042,7 +1267,7 @@ async def send_horoscope(call: CallbackQuery):
     name = zodiacs.get(sign, sign)
     await safe_edit(call.message, f"🌟 Загружаю гороскоп для <b>{name}</b>...")
     text = (
-        f"🌟 <b>Гороскоп — {name}</b>\n\n{get_horoscope(sign)}\n\n"
+        f"🌟 <b>Гороскоп — {name}</b> · бесплатно\n\n{get_horoscope(sign)}\n\n"
         "Если хочешь разобрать ситуацию глубже — оставь заявку."
     )
     await safe_edit(call.message, text, after_value_kb("horoscope"))
@@ -1050,36 +1275,76 @@ async def send_horoscope(call: CallbackQuery):
 
 @dp.callback_query(F.data == "mini_spread_intro")
 async def mini_spread_intro(call: CallbackQuery):
-    text = """✨ <b>Мини-расклад</b>
+    left = await mini_spread_remaining(call.from_user.id)
+    if left <= 0:
+        text = (
+            f"✨ <b>Мини-расклад</b> · бесплатно\n\n"
+            f"На сегодня лимит исчерпан ({MINI_SPREAD_DAILY_LIMIT} из {MINI_SPREAD_DAILY_LIMIT}).\n"
+            "Завтра снова будет доступно — или оставь заявку на полный разбор сейчас."
+        )
+        kb = InlineKeyboardMarkup(inline_keyboard=[
+            [InlineKeyboardButton(text="📝 Заявка на расклад", callback_data="lead_reading")],
+            [InlineKeyboardButton(text="📅 Аркан месяца — 399 ₽", callback_data="month_arcan")],
+            [InlineKeyboardButton(text="↩️ Назад", callback_data="tarot_section")]
+        ])
+        await safe_edit(call.message, text, kb)
+        await call.answer()
+        return
 
-Подумай о ситуации или вопросе, который тебя сейчас беспокоит.
-
-Когда будешь готова — нажми кнопку ниже, и я пришлю тебе карту с посланием."""
+    text = (
+        f"✨ <b>Мини-расклад</b> · бесплатно\n\n"
+        f"Сегодня доступно: <b>{left}</b> из {MINI_SPREAD_DAILY_LIMIT}.\n\n"
+        "Подумай о ситуации или вопросе, который тебя сейчас беспокоит.\n\n"
+        "Когда будешь готова — нажми кнопку ниже."
+    )
     kb = InlineKeyboardMarkup(inline_keyboard=[
         [InlineKeyboardButton(text="🔮 Получить расклад", callback_data="mini_spread")],
         [InlineKeyboardButton(text="↩️ Назад", callback_data="tarot_section")]
     ])
     await safe_edit(call.message, text, kb)
+    await call.answer()
 
 
 @dp.callback_query(F.data == "mini_spread")
 async def mini_spread(call: CallbackQuery):
+    left_before = await mini_spread_remaining(call.from_user.id)
+    if left_before <= 0:
+        await call.answer("Лимит на сегодня закончился", show_alert=True)
+        text = (
+            f"✨ <b>Мини-расклад</b>\n\n"
+            f"Бесплатный лимит на сегодня исчерпан ({MINI_SPREAD_DAILY_LIMIT}/{MINI_SPREAD_DAILY_LIMIT}).\n\n"
+            "Можно оставить заявку на полный расклад или взять Аркан месяца."
+        )
+        kb = InlineKeyboardMarkup(inline_keyboard=[
+            [InlineKeyboardButton(text="📝 Заявка на расклад", callback_data="lead_reading")],
+            [InlineKeyboardButton(text="📅 Аркан месяца — 399 ₽", callback_data="month_arcan")],
+            [InlineKeyboardButton(text="↩️ Назад", callback_data="tarot_section")]
+        ])
+        await safe_edit(call.message, text, kb)
+        return
+
     await log_click(call.from_user.id, "mini_spread")
+    left_after = left_before - 1
     card = random.choice(TAROT_CARDS)
-    text = f"""✨ <b>Мини-расклад</b>
+    text = (
+        f"✨ <b>Мини-расклад</b> · бесплатно\n\n"
+        f"Карта: <b>{card['name']}</b>\n\n"
+        f"{card['text']}\n\n"
+        f"Осталось сегодня: <b>{left_after}</b> из {MINI_SPREAD_DAILY_LIMIT}"
+    )
 
-Карта: {card['name']}
-
-{card['text']}
-
-Если откликнулось — следующий шаг ниже 👇"""
-    kb = InlineKeyboardMarkup(inline_keyboard=[
-        [InlineKeyboardButton(text="📝 Оставить заявку", callback_data="lead_start")],
+    rows = [
+        [InlineKeyboardButton(text="📝 Заявка на расклад", callback_data="lead_reading")],
         [InlineKeyboardButton(text="📅 Аркан месяца — 399 ₽", callback_data="month_arcan")],
-        [InlineKeyboardButton(text="🔄 Ещё один расклад", callback_data="mini_spread")],
-        [InlineKeyboardButton(text="↩️ Назад", callback_data="tarot_section")]
-    ])
-    await safe_edit(call.message, text, kb)
+    ]
+    if left_after > 0:
+        rows.append([InlineKeyboardButton(text="🔄 Ещё один расклад", callback_data="mini_spread")])
+    else:
+        text += "\n\nЛимит на сегодня закончился. Завтра снова будет доступно."
+    rows.append([InlineKeyboardButton(text="↩️ Назад", callback_data="tarot_section")])
+
+    await safe_edit(call.message, text, InlineKeyboardMarkup(inline_keyboard=rows))
+    await call.answer()
 
 
 # ================= ПОЛНЫЕ ТЕКСТЫ УСЛУГ =================
@@ -1087,6 +1352,7 @@ async def mini_spread(call: CallbackQuery):
 async def order_spread(call: CallbackQuery):
     await log_click(call.from_user.id, "order_spread")
     text = """🃏 <b>Заказать личный расклад</b>
+<b>Стоимость: от 2500 ₽</b>
 
 Привет! Я занимаюсь Таро уже 5 лет и смотрю на карты не как на магию, а как на мощный инструмент работы с бессознательным.
 
@@ -1097,6 +1363,8 @@ async def order_spread(call: CallbackQuery):
 • Вместе формулируем точные и глубокие вопросы
 • Делаю полноценный личный расклад длительностью 60 минут в аудиоформате
 • Аудио остаётся у тебя — можно переслушивать и ловить новые инсайты
+
+<b>Стоимость:</b> от 2500 ₽ — зависит от сложности запроса и формата расклада. Точную сумму согласуем после уточнения темы.
 
 <b>Важные ограничения:</b>
 ❌ Не работаю с темами смерти, здоровья и беременности
@@ -1109,7 +1377,7 @@ async def order_spread(call: CallbackQuery):
 
 Готов погрузиться в настоящий психологический разбор через Таро?"""
     kb = InlineKeyboardMarkup(inline_keyboard=[
-        [InlineKeyboardButton(text="📝 Оставить заявку", callback_data="lead_start")],
+        [InlineKeyboardButton(text="📝 Заявка на расклад", callback_data="lead_reading")],
         [InlineKeyboardButton(text="Написать в личку", url="https://t.me/taro_darinsight")],
         [InlineKeyboardButton(text="↩️ Назад", callback_data="tarot_section")]
     ])
@@ -1137,7 +1405,7 @@ async def birth_profile(call: CallbackQuery):
 
 Оставь заявку — и мы согласуем оплату и дату рождения."""
     kb = InlineKeyboardMarkup(inline_keyboard=[
-        [InlineKeyboardButton(text="📝 Оставить заявку", callback_data="lead_start")],
+        [InlineKeyboardButton(text="📝 Заявка на расклад / профиль", callback_data="lead_reading")],
         [InlineKeyboardButton(text="Написать", url="https://t.me/taro_darinsight")],
         [InlineKeyboardButton(text="↩️ Назад", callback_data="tarot_section")]
     ])
@@ -1145,7 +1413,8 @@ async def birth_profile(call: CallbackQuery):
 
 
 @dp.callback_query(F.data == "month_arcan")
-async def month_arcan(call: CallbackQuery):
+async def month_arcan(call: CallbackQuery, state: FSMContext):
+    await state.clear()
     await log_click(call.from_user.id, "month_arcan")
     text = """🃏 <b>Аркан Месяца по дате рождения — 399 ₽</b>
 
@@ -1166,7 +1435,7 @@ async def month_arcan(call: CallbackQuery):
 Объём: 3–5 страниц — удобно читать за один раз и возвращаться к нему в течение месяца.
 Срок подготовки: в течение 24 часов после оплаты и получения даты рождения."""
     kb = InlineKeyboardMarkup(inline_keyboard=[
-        [InlineKeyboardButton(text="📝 Оставить заявку на Аркан", callback_data="lead_start")],
+        [InlineKeyboardButton(text="📝 Заказать Аркан (дата рождения)", callback_data="lead_arcan")],
         [InlineKeyboardButton(text="Заказать в личку", url="https://t.me/taro_darinsight")],
         [InlineKeyboardButton(text="↩️ Назад", callback_data="tarot_section")]
     ])
@@ -1180,10 +1449,10 @@ async def checklist(call: CallbackQuery):
 
 Бесплатный мини-гайд «Тревога под контролем» 📘🕊
 
-Забери гайд — и если откликнется, оставь заявку на разбор."""
+Забери гайд — и если откликнется, оставь заявку на консультацию."""
     kb = InlineKeyboardMarkup(inline_keyboard=[
         [InlineKeyboardButton(text="Получить мини-гайд", url="https://t.me/darinsight_psy/43")],
-        [InlineKeyboardButton(text="📝 Оставить заявку", callback_data="lead_start")],
+        [InlineKeyboardButton(text="📝 Заявка на консультацию", callback_data="lead_consult")],
         [InlineKeyboardButton(text="↩️ Назад", callback_data="psychology_section")]
     ])
     await safe_edit(call.message, text, kb)
@@ -1210,9 +1479,9 @@ async def consultation(call: CallbackQuery):
 • Долгосрочная терапия по психотерапевтическому контракту (глубокая проработка)
 • Краткосрочная поддержка — 1–5 сессий (решение конкретного запроса)
 
-<b>Длительность сессий:</b>
-• Стандартная консультация — 50 минут (онлайн по видеосвязи)
-• Двойная консультация — 100 минут (для более глубокого погружения)
+<b>Стоимость и длительность:</b>
+• 50 минут — <b>3000 ₽</b> (онлайн по видеосвязи)
+• 100 минут — <b>6000 ₽</b> (для более глубокого погружения)
 
 Провожу сессии онлайн и очно в Санкт-Петербурге.
 
@@ -1224,7 +1493,7 @@ async def consultation(call: CallbackQuery):
 
 Регулярно прохожу супервизии, дополнительное обучение и участвую в профессиональных конференциях."""
     kb = InlineKeyboardMarkup(inline_keyboard=[
-        [InlineKeyboardButton(text="📝 Оставить заявку", callback_data="lead_start")],
+        [InlineKeyboardButton(text="📝 Заявка на консультацию", callback_data="lead_consult")],
         [InlineKeyboardButton(text="Написать в личку", url="https://t.me/taro_darinsight")],
         [InlineKeyboardButton(text="↩️ Назад", callback_data="psychology_section")]
     ])
@@ -1246,15 +1515,15 @@ async def about(call: CallbackQuery):
 Я очень люблю свою работу и подхожу к ней с большой заботой. Здесь нет резких «пробиваний» и травматичных разборок — только уважение к вашему темпу, поддержка и постепенное движение к изменениям.
 
 В этом боте вы можете:
-• Оставить заявку на консультацию или расклад
+• Оставить заявку на консультацию (от 3000 ₽) или расклад (от 2500 ₽)
 • Заказать личный расклад Таро
-• Получить Таро-профиль по дате рождения
-• Получить Аркан Месяца
+• Получить Таро-профиль по дате рождения (5475 ₽)
+• Получить Аркан Месяца (399 ₽)
 • И просто найти полезные материалы
 
 Если вы здесь — значит, уже сделали важный шаг к себе. Я рада быть рядом на этом пути ✨"""
     kb = InlineKeyboardMarkup(inline_keyboard=[
-        [InlineKeyboardButton(text="📝 Оставить заявку", callback_data="lead_start")],
+        [InlineKeyboardButton(text="📝 Оставить заявку", callback_data="lead_chooser")],
         [InlineKeyboardButton(text="Спросить в личку", url="https://t.me/taro_darinsight")],
         [InlineKeyboardButton(text="↩️ В главное меню", callback_data="back_to_main")]
     ])
