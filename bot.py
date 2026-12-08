@@ -36,7 +36,7 @@ ADMIN_ID = int(os.getenv("ADMIN_ID", "0"))
 if not BOT_TOKEN:
     raise ValueError("BOT_TOKEN не найден в переменных окружения")
 
-CHANNELS = ["@darinsight_psy", "@darinsight"]
+CHANNELS = ["@darinsight"]
 DB_PATH = "bot_data.db"
 MINI_SPREAD_DAILY_LIMIT = 3  # бесплатных мини-раскладов в сутки
 EXPRESS_PRICE_TEXT = 690  # экспресс: ответ текстом
@@ -97,7 +97,7 @@ REEL_LANDINGS = {
         "title": "тревога",
         "welcome": (
             "👋 Ты пришла из рилса про тревогу.\n\n"
-            "Сначала подпишись на 2 канала — открою короткий мини-разбор "
+            "Сначала подпишись на канал Таро — открою короткий мини-разбор "
             "и покажу, чем могу помочь дальше."
         ),
         "gift_intro": (
@@ -109,7 +109,7 @@ REEL_LANDINGS = {
         "title": "отношения",
         "welcome": (
             "👋 Ты пришла из рилса про отношения.\n\n"
-            "Подпишись на 2 канала — открою мини-разбор по теме "
+            "Подпишись на канал Таро — открою мини-разбор по теме "
             "и варианты, как можно разобрать ситуацию глубже."
         ),
         "gift_intro": (
@@ -121,7 +121,7 @@ REEL_LANDINGS = {
         "title": "выбор",
         "welcome": (
             "👋 Ты пришла из рилса про выбор / решение.\n\n"
-            "Подпишись на 2 канала — открою мини-разбор "
+            "Подпишись на канал Таро — открою мини-разбор "
             "и следующий шаг, если захочешь углубиться."
         ),
         "gift_intro": (
@@ -664,8 +664,7 @@ async def check_subscriptions(user_id: int) -> bool:
 
 def get_subscribe_keyboard():
     return InlineKeyboardMarkup(inline_keyboard=[
-        [InlineKeyboardButton(text="📢 @darinsight_psy", url="https://t.me/darinsight_psy")],
-        [InlineKeyboardButton(text="📢 @darinsight", url="https://t.me/darinsight")],
+        [InlineKeyboardButton(text="📢 @darinsight — канал Таро", url="https://t.me/darinsight")],
         [InlineKeyboardButton(text="✅ Я подписался(ась)", callback_data="check_sub")]
     ])
 
@@ -2878,7 +2877,6 @@ async def tarot_section(call: CallbackQuery):
 async def psychology_section(call: CallbackQuery, state: FSMContext):
     await state.clear()
     kb = InlineKeyboardMarkup(inline_keyboard=[
-        [InlineKeyboardButton(text="📋 Получить мини-гайд · бесплатно", callback_data="checklist")],
         [InlineKeyboardButton(text="📝 Заявка к психологу", callback_data="lead_consult")],
         [InlineKeyboardButton(text="📅 Подробнее", callback_data="consultation")],
         [InlineKeyboardButton(text="↩️ В главное меню", callback_data="back_to_main")]
@@ -2890,6 +2888,50 @@ async def psychology_section(call: CallbackQuery, state: FSMContext):
         "50 мин — <b>3000 ₽</b> · 100 мин — <b>6000 ₽</b>",
         kb,
     )
+    await call.answer()
+
+
+@dp.callback_query(F.data == "consultation")
+async def consultation(call: CallbackQuery):
+    await log_click(call.from_user.id, "consultation")
+    text = """🪴 <b>Консультация психолога</b>
+
+Привет, я Дарья — психолог, гештальт-терапевт.
+
+С 2023 года я помогаю взрослым людям обретать ясность, внутреннюю опору и направление в периоды тревоги, эмоционального хаоса и потери смысла. Сама прошла через подобный опыт, поэтому хорошо понимаю, каково это — когда внутри шумит, а снаружи нужно держаться. Продолжаю личную терапию, считая это важной частью профессиональной этики.
+
+<b>Мой подход</b>
+Работаю интегративно, подбирая инструменты под конкретного человека и запрос:
+• Гештальт-терапия
+• МАК-карты
+• Элементы арт-терапии
+
+Также предлагаю отдельную услугу — психологические расклады Таро как способ глубже увидеть ситуацию и услышать своё бессознательное (на терапевтических сессиях карты не использую).
+
+<b>Форматы работы</b>
+• Долгосрочная терапия по психотерапевтическому контракту (глубокая проработка)
+• Краткосрочная поддержка — 1–5 сессий (решение конкретного запроса)
+
+<b>Стоимость и длительность:</b>
+• 50 минут — <b>3000 ₽</b> (онлайн по видеосвязи)
+• 100 минут — <b>6000 ₽</b> (для более глубокого погружения)
+
+Провожу сессии онлайн и очно в Санкт-Петербурге.
+
+<b>Важные уточнения</b>
+Я не работаю со следующими запросами:
+• ПТСР
+• Расстройства пищевого поведения (РПП)
+• Подростки и дети
+
+Регулярно прохожу супервизии, дополнительное обучение и участвую в профессиональных конференциях."""
+    kb = InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="📝 Заявка к психологу", callback_data="lead_consult")],
+        [InlineKeyboardButton(text="Написать в личку", url="https://t.me/taro_darinsight")],
+        [InlineKeyboardButton(text="↩️ Назад", callback_data="psychology_section")]
+    ])
+    await safe_edit(call.message, text, kb)
+    await call.answer()
 
 
 @dp.callback_query(F.data == "card_of_day")
@@ -3483,64 +3525,6 @@ async def month_arcan(call: CallbackQuery, state: FSMContext):
     await safe_edit(call.message, text, kb)
 
 
-@dp.callback_query(F.data == "checklist")
-async def checklist(call: CallbackQuery):
-    await log_click(call.from_user.id, "checklist")
-    text = """📋 <b>Получить мини-гайд</b>
-
-Бесплатный мини-гайд «Тревога под контролем» 📘🕊
-
-Забери гайд — и если откликнется, оставь заявку на консультацию психолога."""
-    kb = InlineKeyboardMarkup(inline_keyboard=[
-        [InlineKeyboardButton(text="Получить мини-гайд", url="https://t.me/darinsight_psy/43")],
-        [InlineKeyboardButton(text="📝 Заявка к психологу", callback_data="lead_consult")],
-        [InlineKeyboardButton(text="↩️ Назад", callback_data="psychology_section")]
-    ])
-    await safe_edit(call.message, text, kb)
-
-
-@dp.callback_query(F.data == "consultation")
-async def consultation(call: CallbackQuery):
-    await log_click(call.from_user.id, "consultation")
-    text = """🪴 <b>Консультация психолога</b>
-
-Привет, я Дарья — психолог, гештальт-терапевт.
-
-С 2023 года я помогаю взрослым людям обретать ясность, внутреннюю опору и направление в периоды тревоги, эмоционального хаоса и потери смысла. Сама прошла через подобный опыт, поэтому хорошо понимаю, каково это — когда внутри шумит, а снаружи нужно держаться. Продолжаю личную терапию, считая это важной частью профессиональной этики.
-
-<b>Мой подход</b>
-Работаю интегративно, подбирая инструменты под конкретного человека и запрос:
-• Гештальт-терапия
-• МАК-карты
-• Элементы арт-терапии
-
-Также предлагаю отдельную услугу — психологические расклады Таро как способ глубже увидеть ситуацию и услышать своё бессознательное (на терапевтических сессиях карты не использую).
-
-<b>Форматы работы</b>
-• Долгосрочная терапия по психотерапевтическому контракту (глубокая проработка)
-• Краткосрочная поддержка — 1–5 сессий (решение конкретного запроса)
-
-<b>Стоимость и длительность:</b>
-• 50 минут — <b>3000 ₽</b> (онлайн по видеосвязи)
-• 100 минут — <b>6000 ₽</b> (для более глубокого погружения)
-
-Провожу сессии онлайн и очно в Санкт-Петербурге.
-
-<b>Важные уточнения</b>
-Я не работаю со следующими запросами:
-• ПТСР
-• Расстройства пищевого поведения (РПП)
-• Подростки и дети
-
-Регулярно прохожу супервизии, дополнительное обучение и участвую в профессиональных конференциях."""
-    kb = InlineKeyboardMarkup(inline_keyboard=[
-        [InlineKeyboardButton(text="📝 Заявка к психологу", callback_data="lead_consult")],
-        [InlineKeyboardButton(text="Написать в личку", url="https://t.me/taro_darinsight")],
-        [InlineKeyboardButton(text="↩️ Назад", callback_data="psychology_section")]
-    ])
-    await safe_edit(call.message, text, kb)
-
-
 @dp.callback_query(F.data == "about")
 async def about(call: CallbackQuery):
     text = """🪴 <b>Обо мне</b>
@@ -3586,7 +3570,7 @@ async def check_sub(call: CallbackQuery):
         await call.message.edit_text("✅ <b>Подписка подтверждена!</b>\nДобро пожаловать ❤️")
         await after_subscribe_flow(call.message, call.from_user.id, edit=False)
     else:
-        await call.answer("❌ Вы ещё не подписаны на все каналы!", show_alert=True)
+        await call.answer("❌ Сначала подпишись на канал @darinsight", show_alert=True)
 
 
 @dp.message(CommandStart())
@@ -3624,7 +3608,7 @@ async def start(message: Message, command: CommandObject, state: FSMContext):
         else:
             welcome = (
                 "👋 <b>Добро пожаловать в бот Таро и Психологии от Дарьи!</b>\n\n"
-                "Для доступа к контенту подпишитесь на два канала:"
+                "Для доступа подпишись на канал Таро:"
             )
         await message.answer(welcome, reply_markup=get_subscribe_keyboard())
         return
