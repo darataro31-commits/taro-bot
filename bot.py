@@ -51,6 +51,9 @@ PAYMENT_DETAILS = os.getenv(
     "Реквизиты: напиши @taro_darinsight слово «экспресс» — пришлю карту/ссылку.\n"
     "После перевода вернись сюда и нажми «Я оплатил(а)».",
 )
+# Утреннее напоминание (час по Москве, 0–23)
+DAILY_REMINDER_HOUR = int(os.getenv("DAILY_REMINDER_HOUR", "9") or "9")
+DAILY_REMINDER_MINUTE = int(os.getenv("DAILY_REMINDER_MINUTE", "0") or "0")
 
 bot = Bot(token=BOT_TOKEN, default=DefaultBotProperties(parse_mode="HTML"))
 dp = Dispatcher(storage=MemoryStorage())
@@ -61,6 +64,7 @@ class AdminStates(StatesGroup):
     waiting_broadcast = State()
     waiting_schedule_text = State()
     waiting_schedule_time = State()
+    waiting_lead_reply = State()
 
 
 class LeadStates(StatesGroup):
@@ -207,6 +211,12 @@ async def init_db():
             await db.execute("ALTER TABLE users ADD COLUMN source TEXT")
         except Exception:
             pass
+        try:
+            await db.execute(
+                "ALTER TABLE users ADD COLUMN daily_reminder INTEGER DEFAULT 0"
+            )
+        except Exception:
+            pass
         await db.commit()
 
 
@@ -273,6 +283,69 @@ async def count_clicks_today(user_id: int, button: str) -> int:
 async def mini_spread_remaining(user_id: int) -> int:
     used = await count_clicks_today(user_id, "mini_spread")
     return max(0, MINI_SPREAD_DAILY_LIMIT - used)
+
+
+async def is_daily_reminder_on(user_id: int) -> bool:
+    async with aiosqlite.connect(DB_PATH) as db:
+        async with db.execute(
+            "SELECT daily_reminder FROM users WHERE user_id = ?",
+            (user_id,),
+        ) as cur:
+            row = await cur.fetchone()
+            return bool(row and row[0])
+
+
+async def set_daily_reminder(user_id: int, enabled: bool) -> None:
+    async with aiosqlite.connect(DB_PATH) as db:
+        await db.execute(
+            "UPDATE users SET daily_reminder = ? WHERE user_id = ?",
+            (1 if enabled else 0, user_id),
+        )
+        await db.commit()
+
+
+async def list_daily_reminder_users() -> list[int]:
+    async with aiosqlite.connect(DB_PATH) as db:
+        async with db.execute(
+            "SELECT user_id FROM users WHERE daily_reminder = 1"
+        ) as cur:
+            return [int(r[0]) for r in await cur.fetchall()]
+
+
+async def list_daily_reminder_details(limit: int = 40) -> list[dict]:
+    async with aiosqlite.connect(DB_PATH) as db:
+        db.row_factory = aiosqlite.Row
+        async with db.execute(
+            """
+            SELECT user_id, username, first_name, last_activity
+            FROM users
+            WHERE daily_reminder = 1
+            ORDER BY last_activity DESC
+            LIMIT ?
+            """,
+            (limit,),
+        ) as cur:
+            return [dict(r) for r in await cur.fetchall()]
+
+
+async def count_daily_reminders() -> tuple[int, int]:
+    """Возвращает (включено, всего пользователей)."""
+    async with aiosqlite.connect(DB_PATH) as db:
+        async with db.execute(
+            "SELECT COUNT(*) FROM users WHERE daily_reminder = 1"
+        ) as cur:
+            on = int((await cur.fetchone())[0] or 0)
+        async with db.execute("SELECT COUNT(*) FROM users") as cur:
+            total = int((await cur.fetchone())[0] or 0)
+    return on, total
+
+
+def daily_reminder_kb() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="🃏 Открыть карту дня", callback_data="card_of_day")],
+        [InlineKeyboardButton(text="🌟 Гороскоп", callback_data="horoscope")],
+        [InlineKeyboardButton(text="🔕 Не напоминать", callback_data="daily_reminder_off")],
+    ])
 
 
 async def save_lead(
@@ -1482,14 +1555,21 @@ async def safe_edit(message: Message, text: str, reply_markup=None):
         await message.answer(text, reply_markup=reply_markup)
 
 
-def main_menu_kb(user_id: int) -> InlineKeyboardMarkup:
+async def main_menu_kb(user_id: int) -> InlineKeyboardMarkup:
+    reminder_on = await is_daily_reminder_on(user_id)
+    reminder_label = (
+        "☀️ Утреннее напоминание · вкл"
+        if reminder_on
+        else "☀️ Утреннее напоминание"
+    )
     kb = InlineKeyboardMarkup(inline_keyboard=[
         [InlineKeyboardButton(text="⚡️ Экспресс-расклад · 690–990 ₽", callback_data="express_spread")],
         [InlineKeyboardButton(text="📝 Оставить заявку", callback_data="lead_chooser")],
         [InlineKeyboardButton(text="📅 Аркан месяца", callback_data="month_arcan")],
         [InlineKeyboardButton(text="🔮 Расклады Таро", callback_data="tarot_section")],
         [InlineKeyboardButton(text="🧠 Психология", callback_data="psychology_section")],
-        [InlineKeyboardButton(text="ℹ️ Обо мне / Помощь", callback_data="about")]
+        [InlineKeyboardButton(text=reminder_label, callback_data="daily_reminder_settings")],
+        [InlineKeyboardButton(text="ℹ️ Обо мне / Помощь", callback_data="about")],
     ])
     if user_id == ADMIN_ID:
         kb.inline_keyboard.append(
@@ -1500,7 +1580,7 @@ def main_menu_kb(user_id: int) -> InlineKeyboardMarkup:
 
 async def show_main_menu(target: Message, user_id: int, edit: bool = False):
     text = "🎴 <b>Главное меню Таро и Психологии от Дарьи</b>"
-    kb = main_menu_kb(user_id)
+    kb = await main_menu_kb(user_id)
     if edit:
         await safe_edit(target, text, kb)
     else:
@@ -1616,6 +1696,143 @@ CONSULT_FORMAT_LABELS = {
 }
 
 
+LEAD_STATUS_LABELS = {
+    "new": "🆕 Новая",
+    "in_progress": "🔄 В работе",
+    "done": "✅ Готово",
+    "canceled": "❌ Отмена",
+}
+
+LEAD_REPLY_TEMPLATES = {
+    "accepted": (
+        "Приняла твою заявку ✨\n"
+        "Уже в работе — скоро вернусь с ответом."
+    ),
+    "ready": (
+        "Расклад / материал готов 🌿\n"
+        "Сейчас пришлю сюда или уточню детали, если нужно."
+    ),
+    "pay": (
+        "Чтобы продолжить, нужна оплата.\n"
+        "Если ссылка не открылась — напиши мне, пришлю ещё раз."
+    ),
+    "thanks": (
+        "Спасибо за доверие 💛\n"
+        "Если появятся вопросы после разбора — я на связи."
+    ),
+}
+
+
+async def get_lead(lead_id: int) -> dict | None:
+    async with aiosqlite.connect(DB_PATH) as db:
+        db.row_factory = aiosqlite.Row
+        async with db.execute("SELECT * FROM leads WHERE id = ?", (lead_id,)) as cur:
+            row = await cur.fetchone()
+            return dict(row) if row else None
+
+
+async def list_leads(status: str | None = None, limit: int = 12) -> list[dict]:
+    async with aiosqlite.connect(DB_PATH) as db:
+        db.row_factory = aiosqlite.Row
+        if status and status != "all":
+            async with db.execute(
+                """
+                SELECT * FROM leads WHERE status = ?
+                ORDER BY id DESC LIMIT ?
+                """,
+                (status, limit),
+            ) as cur:
+                return [dict(r) for r in await cur.fetchall()]
+        async with db.execute(
+            "SELECT * FROM leads ORDER BY id DESC LIMIT ?",
+            (limit,),
+        ) as cur:
+            return [dict(r) for r in await cur.fetchall()]
+
+
+async def set_lead_status(lead_id: int, status: str) -> None:
+    async with aiosqlite.connect(DB_PATH) as db:
+        await db.execute(
+            "UPDATE leads SET status = ? WHERE id = ?",
+            (status, lead_id),
+        )
+        await db.commit()
+
+
+async def count_leads_by_status() -> dict[str, int]:
+    async with aiosqlite.connect(DB_PATH) as db:
+        async with db.execute(
+            "SELECT status, COUNT(*) FROM leads GROUP BY status"
+        ) as cur:
+            rows = await cur.fetchall()
+    counts = {key: 0 for key in LEAD_STATUS_LABELS}
+    for status, cnt in rows:
+        counts[status or "new"] = int(cnt)
+    return counts
+
+
+async def list_recent_payments(limit: int = 15) -> list[dict]:
+    async with aiosqlite.connect(DB_PATH) as db:
+        db.row_factory = aiosqlite.Row
+        async with db.execute(
+            "SELECT * FROM payments ORDER BY id DESC LIMIT ?",
+            (limit,),
+        ) as cur:
+            return [dict(r) for r in await cur.fetchall()]
+
+
+def lead_card_text(lead: dict) -> str:
+    status = LEAD_STATUS_LABELS.get(lead.get("status") or "new", lead.get("status"))
+    created = (lead.get("created_at") or "")[:16].replace("T", " ")
+    uname = f"@{lead['username']}" if lead.get("username") else "—"
+    req = lead.get("request_text") or "—"
+    if len(req) > 1200:
+        req = req[:1200] + "…"
+    return (
+        f"📥 <b>Заявка #{lead['id']}</b> · {status}\n\n"
+        f"👤 <code>{lead['user_id']}</code> {h(uname)} ({h(lead.get('first_name') or '—')})\n"
+        f"📣 Источник: {h(lead.get('source') or 'прямой /start')}\n"
+        f"🎯 Тема: {h(lead.get('topic') or '—')}\n"
+        f"⏱ Срочность: {h(lead.get('urgency') or '—')}\n"
+        f"📦 Формат: {h(lead.get('format') or '—')}\n"
+        f"🗓 Создана: {h(created)}\n\n"
+        f"💬 Запрос:\n{h(req)}"
+    )
+
+
+def lead_card_kb(lead: dict) -> InlineKeyboardMarkup:
+    lid = lead["id"]
+    uid = lead["user_id"]
+    status = lead.get("status") or "new"
+    rows = [
+        [
+            InlineKeyboardButton(text="🆕 Новая", callback_data=f"adm_st:{lid}:new"),
+            InlineKeyboardButton(text="🔄 В работе", callback_data=f"adm_st:{lid}:in_progress"),
+        ],
+        [
+            InlineKeyboardButton(text="✅ Готово", callback_data=f"adm_st:{lid}:done"),
+            InlineKeyboardButton(text="❌ Отмена", callback_data=f"adm_st:{lid}:canceled"),
+        ],
+        [InlineKeyboardButton(text="✉️ Написать клиенту", callback_data=f"adm_reply:{lid}")],
+        [InlineKeyboardButton(text="💬 Открыть чат", url=f"tg://user?id={uid}")],
+    ]
+    back_status = status if status in LEAD_STATUS_LABELS else "all"
+    rows.append([InlineKeyboardButton(text="↩️ К списку", callback_data=f"adm_leads:{back_status}")])
+    rows.append([InlineKeyboardButton(text="🛠 Админ-панель", callback_data="admin_panel")])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def lead_reply_kb(lead_id: int) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="📩 Приняла в работу", callback_data=f"adm_tpl:{lead_id}:accepted")],
+        [InlineKeyboardButton(text="🌿 Готово / пришлю", callback_data=f"adm_tpl:{lead_id}:ready")],
+        [InlineKeyboardButton(text="💳 Напоминание об оплате", callback_data=f"adm_tpl:{lead_id}:pay")],
+        [InlineKeyboardButton(text="💛 Благодарность", callback_data=f"adm_tpl:{lead_id}:thanks")],
+        [InlineKeyboardButton(text="✍️ Свой текст", callback_data=f"adm_custom:{lead_id}")],
+        [InlineKeyboardButton(text="↩️ К заявке", callback_data=f"adm_lead:{lead_id}")],
+    ])
+
+
 async def notify_admin_lead(lead_id: int, user, source: str | None, data: dict, request_text: str):
     if not ADMIN_ID:
         return
@@ -1632,6 +1849,10 @@ async def notify_admin_lead(lead_id: int, user, source: str | None, data: dict, 
                 f"📦 Формат: {h(data.get('format_choice', '—'))}\n"
                 f"💬 Запрос: {h(request_text)}"
             ),
+            reply_markup=InlineKeyboardMarkup(inline_keyboard=[
+                [InlineKeyboardButton(text="📂 Открыть заявку", callback_data=f"adm_lead:{lead_id}")],
+                [InlineKeyboardButton(text="✉️ Написать", callback_data=f"adm_reply:{lead_id}")],
+            ]),
         )
     except Exception:
         logging.exception("Не удалось отправить заявку админу")
@@ -1990,58 +2211,300 @@ async def consult_text(message: Message, state: FSMContext):
 
 
 # ================= АДМИН-ПАНЕЛЬ =================
-def admin_kb():
+def admin_kb(new_leads: int = 0, pending_pays: int = 0, reminders_on: int = 0):
+    leads_label = "📥 Заявки" + (f" · {new_leads} новых" if new_leads else "")
+    pays_label = "💳 Оплаты" + (f" · {pending_pays} ждут" if pending_pays else "")
+    rem_label = "☀️ Напоминания" + (f" · {reminders_on} вкл" if reminders_on else "")
     return InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text=leads_label, callback_data="adm_leads:new")],
+        [InlineKeyboardButton(text=pays_label, callback_data="admin_payments")],
+        [InlineKeyboardButton(text=rem_label, callback_data="admin_reminders")],
         [InlineKeyboardButton(text="📊 Статистика", callback_data="admin_stats")],
-        [InlineKeyboardButton(text="📥 Заявки", callback_data="admin_leads")],
         [InlineKeyboardButton(text="📢 Рассылка", callback_data="admin_broadcast")],
         [InlineKeyboardButton(text="⏰ Отложенная рассылка", callback_data="admin_schedule")],
         [InlineKeyboardButton(text="🗑 Удалить рассылку", callback_data="admin_delete_broadcast")],
-        [InlineKeyboardButton(text="↩️ В меню", callback_data="back_to_main")]
+        [InlineKeyboardButton(text="↩️ В меню", callback_data="back_to_main")],
     ])
 
 
+async def admin_home_kb() -> InlineKeyboardMarkup:
+    counts = await count_leads_by_status()
+    reminders_on, _ = await count_daily_reminders()
+    async with aiosqlite.connect(DB_PATH) as db:
+        async with db.execute(
+            "SELECT COUNT(*) FROM payments WHERE status = 'pending'"
+        ) as cur:
+            pending_pays = int((await cur.fetchone())[0] or 0)
+    return admin_kb(counts.get("new", 0), pending_pays, reminders_on)
+
+
 @dp.callback_query(F.data == "admin_panel")
-async def admin_panel(call: CallbackQuery):
+async def admin_panel(call: CallbackQuery, state: FSMContext):
     if call.from_user.id != ADMIN_ID:
         return await call.answer("Нет доступа", show_alert=True)
-    await safe_edit(call.message, "🛠 <b>Админ-панель</b>", admin_kb())
+    await state.clear()
+    counts = await count_leads_by_status()
+    text = (
+        "🛠 <b>Админ-панель</b>\n\n"
+        f"🆕 Новых заявок: <b>{counts.get('new', 0)}</b>\n"
+        f"🔄 В работе: <b>{counts.get('in_progress', 0)}</b>\n"
+        f"✅ Готово: <b>{counts.get('done', 0)}</b>"
+    )
+    await safe_edit(call.message, text, await admin_home_kb())
+    await call.answer()
 
 
-@dp.callback_query(F.data == "admin_leads")
+@dp.callback_query((F.data == "admin_leads") | F.data.startswith("adm_leads:"))
 async def admin_leads(call: CallbackQuery):
     if call.from_user.id != ADMIN_ID:
         return
-    async with aiosqlite.connect(DB_PATH) as db:
-        async with db.execute(
-            """
-            SELECT id, user_id, username, topic, urgency, format, request_text, source, created_at
-            FROM leads ORDER BY id DESC LIMIT 15
-            """
-        ) as cur:
-            rows = await cur.fetchall()
+    status = "new"
+    if call.data.startswith("adm_leads:"):
+        status = call.data.split(":", 1)[1]
+    elif call.data == "admin_leads":
+        status = "all"
+
+    rows = await list_leads(None if status == "all" else status, limit=12)
+    title = {
+        "new": "🆕 Новые заявки",
+        "in_progress": "🔄 В работе",
+        "done": "✅ Готовые",
+        "canceled": "❌ Отменённые",
+        "all": "📥 Все заявки",
+    }.get(status, "📥 Заявки")
 
     if not rows:
-        text = "📥 Заявок пока нет."
+        text = f"{title}\n\nПока пусто."
+        buttons = []
     else:
-        parts = ["📥 <b>Последние заявки</b>\n"]
-        for r in rows:
-            lid, uid, uname, topic, urg, fmt, req, source, created = r
-            parts.append(
-                f"#{lid} | <code>{uid}</code> @{uname or '—'}\n"
-                f"{topic} · {urg} · {fmt}\n"
-                f"источник: {source or '—'} | {created[:16].replace('T', ' ')}\n"
-                f"{req[:180]}\n"
-            )
-        text = "\n".join(parts)
+        text = f"{title}\n\nНажми номер, чтобы открыть карточку."
+        buttons = []
+        for lead in rows:
+            uname = f"@{lead['username']}" if lead.get("username") else "—"
+            topic = (lead.get("topic") or "—")[:18]
+            st = LEAD_STATUS_LABELS.get(lead.get("status") or "new", "")
+            buttons.append([InlineKeyboardButton(
+                text=f"#{lead['id']} · {topic} · {uname}",
+                callback_data=f"adm_lead:{lead['id']}",
+            )])
+            text += f"\n{st} · #{lead['id']}"
 
+    filter_row = [
+        InlineKeyboardButton(text="🆕", callback_data="adm_leads:new"),
+        InlineKeyboardButton(text="🔄", callback_data="adm_leads:in_progress"),
+        InlineKeyboardButton(text="✅", callback_data="adm_leads:done"),
+        InlineKeyboardButton(text="Все", callback_data="adm_leads:all"),
+    ]
+    buttons.append(filter_row)
+    buttons.append([InlineKeyboardButton(text="↩️ Админ-панель", callback_data="admin_panel")])
+    await safe_edit(call.message, text[:3900], InlineKeyboardMarkup(inline_keyboard=buttons))
+    await call.answer()
+
+
+@dp.callback_query(F.data.startswith("adm_lead:"))
+async def admin_lead_card(call: CallbackQuery, state: FSMContext):
+    if call.from_user.id != ADMIN_ID:
+        return
+    await state.clear()
+    lead_id = int(call.data.split(":")[1])
+    lead = await get_lead(lead_id)
+    if not lead:
+        await call.answer("Заявка не найдена", show_alert=True)
+        return
+    await safe_edit(call.message, lead_card_text(lead), lead_card_kb(lead))
+    await call.answer()
+
+
+@dp.callback_query(F.data.startswith("adm_st:"))
+async def admin_set_lead_status(call: CallbackQuery):
+    if call.from_user.id != ADMIN_ID:
+        return
+    _, lead_id_s, status = call.data.split(":", 2)
+    if status not in LEAD_STATUS_LABELS:
+        await call.answer("Неизвестный статус", show_alert=True)
+        return
+    lead_id = int(lead_id_s)
+    await set_lead_status(lead_id, status)
+    lead = await get_lead(lead_id)
+    if not lead:
+        await call.answer("Заявка не найдена", show_alert=True)
+        return
+    await safe_edit(call.message, lead_card_text(lead), lead_card_kb(lead))
+    await call.answer(LEAD_STATUS_LABELS[status])
+
+
+@dp.callback_query(F.data.startswith("adm_reply:"))
+async def admin_reply_menu(call: CallbackQuery, state: FSMContext):
+    if call.from_user.id != ADMIN_ID:
+        return
+    await state.clear()
+    lead_id = int(call.data.split(":")[1])
+    lead = await get_lead(lead_id)
+    if not lead:
+        await call.answer("Заявка не найдена", show_alert=True)
+        return
     await safe_edit(
         call.message,
-        text[:4000],
+        f"✉️ <b>Ответ клиенту по заявке #{lead_id}</b>\n\n"
+        "Выбери шаблон или напиши свой текст.",
+        lead_reply_kb(lead_id),
+    )
+    await call.answer()
+
+
+@dp.callback_query(F.data.startswith("adm_tpl:"))
+async def admin_send_template(call: CallbackQuery):
+    if call.from_user.id != ADMIN_ID:
+        return
+    _, lead_id_s, key = call.data.split(":", 2)
+    lead_id = int(lead_id_s)
+    lead = await get_lead(lead_id)
+    template = LEAD_REPLY_TEMPLATES.get(key)
+    if not lead or not template:
+        await call.answer("Не найдено", show_alert=True)
+        return
+    try:
+        await bot.send_message(
+            lead["user_id"],
+            f"💌 <b>Сообщение от Дарьи</b>\n\n{template}",
+        )
+    except Exception:
+        logging.exception("Не удалось написать клиенту %s", lead["user_id"])
+        await call.answer("Не удалось отправить. Возможно, клиент заблокировал бота.", show_alert=True)
+        return
+    if (lead.get("status") or "new") == "new" and key == "accepted":
+        await set_lead_status(lead_id, "in_progress")
+        lead = await get_lead(lead_id)
+    await safe_edit(
+        call.message,
+        f"✅ Шаблон отправлен клиенту по заявке #{lead_id}.\n\n" + lead_card_text(lead),
+        lead_card_kb(lead),
+    )
+    await call.answer("Отправлено")
+
+
+@dp.callback_query(F.data.startswith("adm_custom:"))
+async def admin_custom_reply_start(call: CallbackQuery, state: FSMContext):
+    if call.from_user.id != ADMIN_ID:
+        return
+    lead_id = int(call.data.split(":")[1])
+    lead = await get_lead(lead_id)
+    if not lead:
+        await call.answer("Заявка не найдена", show_alert=True)
+        return
+    await state.set_state(AdminStates.waiting_lead_reply)
+    await state.update_data(reply_lead_id=lead_id)
+    await safe_edit(
+        call.message,
+        f"✍️ Напиши сообщение для заявки #{lead_id}.\n"
+        "Можно с HTML.\n\nОтмена: /cancel",
         InlineKeyboardMarkup(inline_keyboard=[
-            [InlineKeyboardButton(text="↩️ Назад", callback_data="admin_panel")]
+            [InlineKeyboardButton(text="❌ Отмена", callback_data=f"adm_lead:{lead_id}")]
         ]),
     )
+    await call.answer()
+
+
+@dp.message(AdminStates.waiting_lead_reply)
+async def admin_custom_reply_send(message: Message, state: FSMContext):
+    if message.from_user.id != ADMIN_ID:
+        return
+    data = await state.get_data()
+    lead_id = data.get("reply_lead_id")
+    lead = await get_lead(int(lead_id)) if lead_id else None
+    if not lead:
+        await state.clear()
+        await message.answer("Заявка не найдена.", reply_markup=await admin_home_kb())
+        return
+    text = message.html_text or message.text or ""
+    if len(text.strip()) < 1:
+        await message.answer("Пустое сообщение. Напиши текст или /cancel.")
+        return
+    try:
+        await bot.send_message(
+            lead["user_id"],
+            f"💌 <b>Сообщение от Дарьи</b>\n\n{text}",
+        )
+    except Exception:
+        logging.exception("Не удалось написать клиенту %s", lead["user_id"])
+        await message.answer("Не удалось отправить. Возможно, клиент заблокировал бота.")
+        return
+    await state.clear()
+    if (lead.get("status") or "new") == "new":
+        await set_lead_status(lead["id"], "in_progress")
+        lead = await get_lead(lead["id"])
+    await message.answer(
+        f"✅ Отправлено клиенту по заявке #{lead['id']}.",
+        reply_markup=lead_card_kb(lead),
+    )
+
+
+@dp.callback_query(F.data == "admin_reminders")
+async def admin_reminders(call: CallbackQuery):
+    if call.from_user.id != ADMIN_ID:
+        return
+    on_count, total = await count_daily_reminders()
+    off_count = max(0, total - on_count)
+    rows = await list_daily_reminder_details(40)
+    parts = [
+        "☀️ <b>Утренние напоминания</b>\n\n"
+        f"✅ Включено: <b>{on_count}</b>\n"
+        f"🔕 Выключено / не включали: <b>{off_count}</b>\n"
+        f"👥 Всего пользователей: <b>{total}</b>\n"
+        f"⏰ Время рассылки: <b>{DAILY_REMINDER_HOUR:02d}:{DAILY_REMINDER_MINUTE:02d}</b> МСК\n"
+    ]
+    if rows:
+        parts.append("\n<b>Кто включил</b> (последние по активности):")
+        for u in rows:
+            uname = f"@{u['username']}" if u.get("username") else "—"
+            active = (u.get("last_activity") or "")[:16].replace("T", " ")
+            parts.append(
+                f"• <code>{u['user_id']}</code> {h(uname)} "
+                f"({h(u.get('first_name') or '—')}) · {h(active or '—')}"
+            )
+    else:
+        parts.append("\nПока никто не включил напоминания.")
+    await safe_edit(
+        call.message,
+        "\n".join(parts)[:3900],
+        InlineKeyboardMarkup(inline_keyboard=[
+            [InlineKeyboardButton(text="🔄 Обновить", callback_data="admin_reminders")],
+            [InlineKeyboardButton(text="↩️ Админ-панель", callback_data="admin_panel")],
+        ]),
+    )
+    await call.answer()
+
+
+@dp.callback_query(F.data == "admin_payments")
+async def admin_payments(call: CallbackQuery):
+    if call.from_user.id != ADMIN_ID:
+        return
+    rows = await list_recent_payments(15)
+    if not rows:
+        text = "💳 Оплат пока нет."
+    else:
+        parts = ["💳 <b>Последние оплаты</b>\n"]
+        for p in rows:
+            created = (p.get("created_at") or "")[:16].replace("T", " ")
+            uname = f"@{p['username']}" if p.get("username") else "—"
+            st = p.get("status") or "—"
+            lead_bit = f" · заявка #{p['lead_id']}" if p.get("lead_id") else ""
+            parts.append(
+                f"#{p['id']} · <b>{p.get('amount_rub') or '—'} ₽</b> · {st}{lead_bit}\n"
+                f"<code>{p['user_id']}</code> {uname}\n"
+                f"{h(p.get('description') or '—')}\n"
+                f"{created}\n"
+            )
+        text = "\n".join(parts)
+    await safe_edit(
+        call.message,
+        text[:3900],
+        InlineKeyboardMarkup(inline_keyboard=[
+            [InlineKeyboardButton(text="🔄 Обновить", callback_data="admin_payments")],
+            [InlineKeyboardButton(text="↩️ Админ-панель", callback_data="admin_panel")],
+        ]),
+    )
+    await call.answer()
 
 
 @dp.callback_query(F.data == "admin_stats")
@@ -2053,70 +2516,123 @@ async def admin_stats(call: CallbackQuery):
         async with db.execute("SELECT COUNT(*) FROM users") as c:
             total = (await c.fetchone())[0]
         async with db.execute(
-            "SELECT user_id, username, first_name FROM users WHERE joined_at LIKE ? ORDER BY joined_at DESC LIMIT 20",
-            (f"{today}%",)
+            "SELECT COUNT(*) FROM users WHERE joined_at LIKE ?",
+            (f"{today}%",),
         ) as c:
-            new_users = await c.fetchall()
+            new_today = (await c.fetchone())[0]
         async with db.execute(
-            "SELECT user_id, username, first_name FROM users WHERE last_activity LIKE ? ORDER BY last_activity DESC LIMIT 20",
-            (f"{today}%",)
+            "SELECT COUNT(*) FROM users WHERE last_activity LIKE ?",
+            (f"{today}%",),
         ) as c:
-            active_users = await c.fetchall()
-        async with db.execute("""
-            SELECT u.user_id, u.username, u.first_name, COUNT(*)
-            FROM clicks c JOIN users u ON c.user_id = u.user_id
-            WHERE c.button = 'card_of_day' AND c.clicked_at LIKE ?
-            GROUP BY u.user_id ORDER BY COUNT(*) DESC LIMIT 20
-        """, (f"{today}%",)) as c:
-            card_clicks = await c.fetchall()
-        async with db.execute("""
-            SELECT u.user_id, u.username, u.first_name, COUNT(*)
-            FROM clicks c JOIN users u ON c.user_id = u.user_id
-            WHERE c.button = 'horoscope' AND c.clicked_at LIKE ?
-            GROUP BY u.user_id ORDER BY COUNT(*) DESC LIMIT 20
-        """, (f"{today}%",)) as c:
-            horo_clicks = await c.fetchall()
+            active_today = (await c.fetchone())[0]
         async with db.execute(
             "SELECT COUNT(*) FROM leads WHERE created_at LIKE ?",
-            (f"{today}%",)
+            (f"{today}%",),
         ) as c:
             leads_today = (await c.fetchone())[0]
         async with db.execute("SELECT COUNT(*) FROM leads") as c:
             leads_total = (await c.fetchone())[0]
+        async with db.execute(
+            """
+            SELECT topic, COUNT(*) FROM leads
+            WHERE created_at LIKE ?
+            GROUP BY topic ORDER BY COUNT(*) DESC
+            """,
+            (f"{today}%",),
+        ) as c:
+            topics_today = await c.fetchall()
+        async with db.execute(
+            """
+            SELECT topic, COUNT(*) FROM leads
+            GROUP BY topic ORDER BY COUNT(*) DESC LIMIT 8
+            """
+        ) as c:
+            topics_all = await c.fetchall()
+        async with db.execute(
+            """
+            SELECT source, COUNT(*) FROM users
+            WHERE source IS NOT NULL AND source != ''
+            GROUP BY source ORDER BY COUNT(*) DESC LIMIT 10
+            """
+        ) as c:
+            sources = await c.fetchall()
+        async with db.execute(
+            "SELECT COUNT(*), COALESCE(SUM(amount_rub),0) FROM payments WHERE status='succeeded'"
+        ) as c:
+            pay_ok_count, pay_ok_sum = await c.fetchone()
+        async with db.execute(
+            """
+            SELECT COUNT(*), COALESCE(SUM(amount_rub),0) FROM payments
+            WHERE status='succeeded' AND created_at LIKE ?
+            """,
+            (f"{today}%",),
+        ) as c:
+            pay_today_count, pay_today_sum = await c.fetchone()
+        async with db.execute(
+            "SELECT COUNT(*) FROM payments WHERE status='pending'"
+        ) as c:
+            pay_pending = (await c.fetchone())[0]
+        async with db.execute(
+            "SELECT COUNT(*) FROM clicks WHERE button='mini_spread' AND clicked_at LIKE ?",
+            (f"{today}%",),
+        ) as c:
+            mini_today = (await c.fetchone())[0]
+        async with db.execute(
+            "SELECT COUNT(*) FROM clicks WHERE button='card_of_day' AND clicked_at LIKE ?",
+            (f"{today}%",),
+        ) as c:
+            card_today = (await c.fetchone())[0]
+        async with db.execute(
+            "SELECT COUNT(*) FROM clicks WHERE button='express_spread' AND clicked_at LIKE ?",
+            (f"{today}%",),
+        ) as c:
+            express_clicks = (await c.fetchone())[0]
 
-    def fmt_users(rows):
+    status_counts = await count_leads_by_status()
+
+    def fmt_pairs(rows):
         if not rows:
             return "нет"
-        return "\n".join([
-            f"• <code>{r[0]}</code> @{r[1] or '—'} ({r[2] or '—'})" for r in rows
-        ])
-
-    def fmt_clicks(rows):
-        if not rows:
-            return "нет"
-        return "\n".join([
-            f"• <code>{r[0]}</code> @{r[1] or '—'} — {r[3]} раз" for r in rows
-        ])
+        return "\n".join([f"• {h(name or '—')}: <b>{cnt}</b>" for name, cnt in rows])
 
     text = f"""📊 <b>Статистика</b>
 
-👥 Всего пользователей: <b>{total}</b>
-📥 Заявок сегодня: <b>{leads_today}</b> | всего: <b>{leads_total}</b>
+👥 Пользователи: <b>{total}</b>
+🆕 Новые сегодня: <b>{new_today}</b> · активные: <b>{active_today}</b>
 
-🆕 <b>Новые сегодня:</b>
-{fmt_users(new_users)}
+📥 Заявки сегодня: <b>{leads_today}</b> · всего: <b>{leads_total}</b>
+🆕 {status_counts.get('new', 0)} · 🔄 {status_counts.get('in_progress', 0)} · ✅ {status_counts.get('done', 0)}
 
-📅 <b>Активные сегодня:</b>
-{fmt_users(active_users)}
+💳 Оплаты сегодня: <b>{pay_today_count}</b> / {pay_today_sum} ₽
+💳 Успешные всего: <b>{pay_ok_count}</b> / {pay_ok_sum} ₽ · ждут: <b>{pay_pending}</b>
 
-🃏 <b>Карта Дня сегодня:</b>
-{fmt_clicks(card_clicks)}
+🎯 <b>Темы заявок сегодня:</b>
+{fmt_pairs(topics_today)}
 
-🌟 <b>Гороскоп сегодня:</b>
-{fmt_clicks(horo_clicks)}"""
-    await safe_edit(call.message, text, InlineKeyboardMarkup(inline_keyboard=[
-        [InlineKeyboardButton(text="↩️ Назад", callback_data="admin_panel")]
-    ]))
+📦 <b>Темы всего:</b>
+{fmt_pairs(topics_all)}
+
+📣 <b>Источники пользователей:</b>
+{fmt_pairs(sources)}
+
+🃏 Карта дня сегодня: <b>{card_today}</b>
+✨ Мини-расклад сегодня: <b>{mini_today}</b>
+⚡️ Клики в экспресс сегодня: <b>{express_clicks}</b>"""
+    rem_on, rem_total = await count_daily_reminders()
+    text += (
+        f"\n☀️ Напоминания вкл: <b>{rem_on}</b> из {rem_total}"
+    )
+    await safe_edit(
+        call.message,
+        text[:3900],
+        InlineKeyboardMarkup(inline_keyboard=[
+            [InlineKeyboardButton(text="📥 К заявкам", callback_data="adm_leads:new")],
+            [InlineKeyboardButton(text="💳 К оплатам", callback_data="admin_payments")],
+            [InlineKeyboardButton(text="☀️ Напоминания", callback_data="admin_reminders")],
+            [InlineKeyboardButton(text="↩️ Назад", callback_data="admin_panel")],
+        ]),
+    )
+    await call.answer()
 
 
 # ---------- РАССЫЛКА ----------
@@ -2169,7 +2685,7 @@ async def process_broadcast(message: Message, state: FSMContext):
 
     await message.answer(
         f"✅ Рассылка завершена\nУспешно: {ok}\nОшибок: {fail}\nID рассылки: <code>{broadcast_id}</code>",
-        reply_markup=admin_kb()
+        reply_markup=await admin_home_kb()
     )
 
 
@@ -2243,7 +2759,7 @@ async def delete_selected_broadcast(call: CallbackQuery):
     await safe_edit(
         call.message,
         f"✅ Рассылка #{broadcast_id} удалена\nУдалено сообщений: <b>{deleted}</b>",
-        admin_kb()
+        await admin_home_kb(),
     )
 
 
@@ -2296,7 +2812,7 @@ async def schedule_time(message: Message, state: FSMContext):
         await state.clear()
         await message.answer(
             f"✅ Рассылка запланирована на {send_at.strftime('%d.%m.%Y %H:%M')}",
-            reply_markup=admin_kb()
+            reply_markup=await admin_home_kb(),
         )
     except ValueError:
         await message.answer("Неверный формат. Пример: 30.07.2026 10:00")
@@ -2384,7 +2900,102 @@ async def send_card_of_day(call: CallbackQuery):
         f"🃏 <b>Карта Дня</b> · бесплатно\n\n{get_card_of_the_day()}\n\n"
         "Если откликнулось — оставь заявку на расклад или возьми Аркан месяца."
     )
-    await safe_edit(call.message, text, after_value_kb("tarot_section"))
+    kb = after_value_kb("tarot_section")
+    if not await is_daily_reminder_on(call.from_user.id):
+        kb.inline_keyboard.insert(
+            0,
+            [InlineKeyboardButton(
+                text="☀️ Напоминать мне каждое утро",
+                callback_data="daily_reminder_on",
+            )],
+        )
+    await safe_edit(call.message, text, kb)
+    await call.answer()
+
+
+async def render_daily_reminder_settings(message: Message, user_id: int):
+    on = await is_daily_reminder_on(user_id)
+    if on:
+        text = (
+            "☀️ <b>Утреннее напоминание</b> · включено\n\n"
+            f"Каждый день около <b>{DAILY_REMINDER_HOUR:02d}:{DAILY_REMINDER_MINUTE:02d}</b> "
+            "(по Москве) пришлю короткое сообщение: карта дня готова.\n\n"
+            "Можно выключить в любой момент."
+        )
+        rows = [
+            [InlineKeyboardButton(text="🔕 Выключить", callback_data="daily_reminder_off")],
+            [InlineKeyboardButton(text="🃏 Карта дня сейчас", callback_data="card_of_day")],
+            [InlineKeyboardButton(text="↩️ В меню", callback_data="back_to_main")],
+        ]
+    else:
+        text = (
+            "☀️ <b>Утреннее напоминание</b> · выключено\n\n"
+            "Если включишь — раз в день мягко напомню про карту дня и гороскоп.\n"
+            f"Время: около <b>{DAILY_REMINDER_HOUR:02d}:{DAILY_REMINDER_MINUTE:02d}</b> по Москве.\n\n"
+            "Выключить можно одной кнопкой в любом напоминании."
+        )
+        rows = [
+            [InlineKeyboardButton(text="✅ Включить", callback_data="daily_reminder_on")],
+            [InlineKeyboardButton(text="↩️ В меню", callback_data="back_to_main")],
+        ]
+    await safe_edit(message, text, InlineKeyboardMarkup(inline_keyboard=rows))
+
+
+@dp.callback_query(F.data == "daily_reminder_settings")
+async def daily_reminder_settings(call: CallbackQuery):
+    await render_daily_reminder_settings(call.message, call.from_user.id)
+    await call.answer()
+
+
+@dp.callback_query(F.data == "daily_reminder_on")
+async def daily_reminder_on(call: CallbackQuery):
+    await add_user(
+        call.from_user.id,
+        call.from_user.username,
+        call.from_user.first_name,
+    )
+    await set_daily_reminder(call.from_user.id, True)
+    await log_click(call.from_user.id, "daily_reminder_on")
+    await call.answer("Напоминание включено", show_alert=True)
+    await render_daily_reminder_settings(call.message, call.from_user.id)
+
+
+@dp.callback_query(F.data == "daily_reminder_off")
+async def daily_reminder_off(call: CallbackQuery):
+    await set_daily_reminder(call.from_user.id, False)
+    await log_click(call.from_user.id, "daily_reminder_off")
+    await call.answer("Больше не буду напоминать", show_alert=True)
+    text = (
+        "☀️ Утренние напоминания выключены.\n\n"
+        "Снова включить можно в главном меню → «Утреннее напоминание»."
+    )
+    await safe_edit(
+        call.message,
+        text,
+        InlineKeyboardMarkup(inline_keyboard=[
+            [InlineKeyboardButton(text="☀️ Включить снова", callback_data="daily_reminder_on")],
+            [InlineKeyboardButton(text="🃏 Карта дня", callback_data="card_of_day")],
+            [InlineKeyboardButton(text="↩️ В меню", callback_data="back_to_main")],
+        ]),
+    )
+
+
+async def send_daily_reminders():
+    users = await list_daily_reminder_users()
+    if not users:
+        return
+    text = (
+        "☀️ <b>Доброе утро</b>\n\n"
+        "Твоя карта дня готова — мягкий ориентир на сегодня.\n"
+        "Можно сразу глянуть и гороскоп."
+    )
+    kb = daily_reminder_kb()
+    for uid in users:
+        try:
+            await bot.send_message(uid, text, reply_markup=kb)
+            await asyncio.sleep(0.05)
+        except Exception:
+            logging.exception("Не удалось отправить утреннее напоминание %s", uid)
 
 
 @dp.callback_query(F.data == "horoscope")
@@ -3035,7 +3646,14 @@ async def cancel(message: Message, state: FSMContext):
 @dp.message(Command("admin"))
 async def admin_cmd(message: Message):
     if message.from_user.id == ADMIN_ID:
-        await message.answer("🛠 <b>Админ-панель</b>", reply_markup=admin_kb())
+        counts = await count_leads_by_status()
+        await message.answer(
+            "🛠 <b>Админ-панель</b>\n\n"
+            f"🆕 Новых заявок: <b>{counts.get('new', 0)}</b>\n"
+            f"🔄 В работе: <b>{counts.get('in_progress', 0)}</b>\n"
+            f"✅ Готово: <b>{counts.get('done', 0)}</b>",
+            reply_markup=await admin_home_kb(),
+        )
 
 
 async def on_startup():
@@ -3049,6 +3667,20 @@ async def on_startup():
             id="yk_poll",
             replace_existing=True,
         )
+    try:
+        from zoneinfo import ZoneInfo
+        tz = ZoneInfo("Europe/Moscow")
+    except Exception:
+        tz = None
+    scheduler.add_job(
+        send_daily_reminders,
+        "cron",
+        hour=max(0, min(23, DAILY_REMINDER_HOUR)),
+        minute=max(0, min(59, DAILY_REMINDER_MINUTE)),
+        timezone=tz,
+        id="daily_card_reminder",
+        replace_existing=True,
+    )
     async with aiosqlite.connect(DB_PATH) as db:
         async with db.execute("SELECT text, send_at FROM scheduled WHERE status='pending'") as cur:
             rows = await cur.fetchall()
