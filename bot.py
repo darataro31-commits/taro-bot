@@ -75,8 +75,10 @@ class LeadStates(StatesGroup):
     consult_topic = State()
     consult_format = State()
     consult_text = State()
-    # экспресс-расклад: вопрос → формат → оплата
+    # экспресс-расклад: ситуация → имя → дата → формат → оплата
     express_question = State()
+    express_name = State()
+    express_birthdate = State()
     express_format = State()
     express_payment = State()
 
@@ -478,7 +480,8 @@ def success_text_for_order(order: dict, lead_id: int) -> str:
         deadline = express_deadline_str()
         return (
             f"✅ <b>Оплата прошла.</b> Заявка #{lead_id} принята.\n\n"
-            f"Вопрос зафиксирован. Отвечу <b>до {deadline}</b>."
+            f"Ситуация зафиксирована. Расклад будет готов "
+            f"<b>до {deadline}</b> (в течение 24 часов)."
         )
     if product == "arcan":
         return (
@@ -1483,7 +1486,7 @@ def main_menu_kb(user_id: int) -> InlineKeyboardMarkup:
     kb = InlineKeyboardMarkup(inline_keyboard=[
         [InlineKeyboardButton(text="⚡️ Экспресс-расклад · 690–990 ₽", callback_data="express_spread")],
         [InlineKeyboardButton(text="📝 Оставить заявку", callback_data="lead_chooser")],
-        [InlineKeyboardButton(text="📅 Аркан месяца — 399 ₽", callback_data="month_arcan")],
+        [InlineKeyboardButton(text="📅 Аркан месяца", callback_data="month_arcan")],
         [InlineKeyboardButton(text="🔮 Расклады Таро", callback_data="tarot_section")],
         [InlineKeyboardButton(text="🧠 Психология", callback_data="psychology_section")],
         [InlineKeyboardButton(text="ℹ️ Обо мне / Помощь", callback_data="about")]
@@ -1751,7 +1754,7 @@ async def lead_arcan(call: CallbackQuery, state: FSMContext):
     await safe_edit(
         call.message,
         "📅 <b>Заявка на Аркан месяца — 399 ₽</b>\n\n"
-        "Шаг 1/2 — напиши <b>имя</b> (как указать в PDF).\n\n"
+        "Шаг 1/2 — напиши <b>имя</b>.\n\n"
         "Отмена: /cancel",
         InlineKeyboardMarkup(inline_keyboard=[
             [InlineKeyboardButton(text="❌ Отмена", callback_data="month_arcan")]
@@ -1777,7 +1780,7 @@ async def lead_profile(call: CallbackQuery, state: FSMContext):
     await safe_edit(
         call.message,
         "🎂 <b>Заявка на Таро-профиль — 5475 ₽</b>\n\n"
-        "Шаг 1/2 — напиши <b>имя</b> (как указать в PDF).\n\n"
+        "Шаг 1/2 — напиши <b>имя</b>.\n\n"
         "Отмена: /cancel",
         InlineKeyboardMarkup(inline_keyboard=[
             [InlineKeyboardButton(text="❌ Отмена", callback_data="birth_profile")]
@@ -2345,10 +2348,12 @@ async def tarot_section(call: CallbackQuery):
     await safe_edit(
         call.message,
         "🔮 <b>Расклады Таро</b>\n\n"
-        "Бесплатно: карта дня, гороскоп и мини-расклад "
+        "Здесь можно мягко посмотреть на ситуацию через карты — "
+        "от короткой бесплатной подсказки до глубокого личного разбора.\n\n"
+        f"Бесплатно: карта дня, гороскоп и мини-расклад "
         f"(до {MINI_SPREAD_DAILY_LIMIT} раз в день).\n"
-        "Быстрый платный формат — экспресс-расклад за 24 часа.\n"
-        "Глубже — полный аудио-расклад, Аркан месяца или Таро-профиль.",
+        "Быстро и по делу — экспресс за 24 часа.\n"
+        "Глубже — аудио-расклад на 60 минут, Аркан месяца или Таро-профиль.",
         kb,
     )
 
@@ -2359,7 +2364,7 @@ async def psychology_section(call: CallbackQuery, state: FSMContext):
     kb = InlineKeyboardMarkup(inline_keyboard=[
         [InlineKeyboardButton(text="📋 Получить мини-гайд · бесплатно", callback_data="checklist")],
         [InlineKeyboardButton(text="📝 Заявка к психологу", callback_data="lead_consult")],
-        [InlineKeyboardButton(text="📅 Подробнее · от 3000 ₽", callback_data="consultation")],
+        [InlineKeyboardButton(text="📅 Подробнее", callback_data="consultation")],
         [InlineKeyboardButton(text="↩️ В главное меню", callback_data="back_to_main")]
     ])
     await safe_edit(
@@ -2427,8 +2432,10 @@ async def mini_spread_intro(call: CallbackQuery):
     text = (
         f"✨ <b>Мини-расклад</b> · бесплатно\n\n"
         f"Сегодня доступно: <b>{left}</b> из {MINI_SPREAD_DAILY_LIMIT}.\n\n"
-        "Подумай о ситуации или вопросе, который тебя сейчас беспокоит.\n\n"
-        "Когда будешь готова — нажми кнопку ниже."
+        "Это короткая бесплатная подсказка на одну карту — "
+        "не полный разбор, а мягкий ориентир на сейчас.\n\n"
+        "Держи в уме ситуацию или вопрос, который тебя беспокоит, "
+        "и нажми кнопку ниже."
     )
     kb = InlineKeyboardMarkup(inline_keyboard=[
         [InlineKeyboardButton(text="🔮 Получить расклад", callback_data="mini_spread")],
@@ -2489,17 +2496,20 @@ async def express_spread(call: CallbackQuery, state: FSMContext):
     await log_click(call.from_user.id, "express_spread")
     text = (
         "⚡️ <b>Экспресс-расклад</b>\n\n"
-        "<b>Формат:</b> 1 чёткий вопрос → 1–3 карты → "
+        "<b>Формат:</b> одна ситуация → 1–3 карты → "
         "ответ текстом или голосом (3–5 мин).\n\n"
+        "Чем подробнее опишешь ситуацию — тем конкретнее и точнее будет ответ.\n"
+        "Для расклада понадобятся <b>имя</b> и <b>дата рождения</b>.\n\n"
         f"<b>Цена:</b> текст — {EXPRESS_PRICE_TEXT} ₽ · "
         f"голос — {EXPRESS_PRICE_VOICE} ₽\n"
-        "<b>Срок ответа:</b> до 24 часов после оплаты.\n\n"
-        "Подойдёт, если нужен быстрый ясный взгляд на одну ситуацию — "
-        "без длинного аудио на час.\n\n"
+        "<b>Срок:</b> расклад будет готов в течение 24 часов после оплаты.\n\n"
+        "Если хочется глубже разобрать тему — можно взять "
+        "полноценный аудио-расклад на 60 минут.\n\n"
         "❌ Не работаю с темами смерти, здоровья и беременности."
     )
     kb = InlineKeyboardMarkup(inline_keyboard=[
-        [InlineKeyboardButton(text="✍️ Задать вопрос", callback_data="lead_express")],
+        [InlineKeyboardButton(text="✍️ Оформить экспресс", callback_data="lead_express")],
+        [InlineKeyboardButton(text="💳 Полный расклад · 60 мин", callback_data="order_spread")],
         [InlineKeyboardButton(text="Написать в личку", url="https://t.me/taro_darinsight")],
         [InlineKeyboardButton(text="↩️ Назад", callback_data="tarot_section")],
     ])
@@ -2516,9 +2526,11 @@ async def lead_express(call: CallbackQuery, state: FSMContext):
     await safe_edit(
         call.message,
         "⚡️ <b>Экспресс-расклад</b>\n\n"
-        "Шаг 1/3 — напиши <b>один чёткий вопрос</b>.\n\n"
-        "Хорошо: «Что мне важно учесть в решении уйти с работы?»\n"
-        "Слабо: «Что меня ждёт?» / несколько тем сразу.\n\n"
+        "Шаг 1/5 — опиши <b>ситуацию и вопрос</b>.\n\n"
+        "Чем подробнее расскажешь контекст — тем конкретнее будет ответ.\n\n"
+        "Хорошо: что происходит, кто участвует, что уже пробовала, "
+        "какой выбор стоит сейчас.\n"
+        "Слабо: «Что меня ждёт?» без деталей.\n\n"
         "Отмена: /cancel",
         InlineKeyboardMarkup(inline_keyboard=[
             [InlineKeyboardButton(text="❌ Отмена", callback_data="express_spread")]
@@ -2532,19 +2544,76 @@ async def express_question(message: Message, state: FSMContext):
     question = (message.text or "").strip()
     if len(question) < 10:
         await message.answer(
-            "Слишком коротко. Сформулируй один конкретный вопрос "
-            "(хотя бы пару слов про ситуацию)."
+            "Слишком коротко. Добавь деталей: что происходит и о чём именно вопрос."
         )
         return
-    if len(question) > 800:
-        await message.answer("Сожми вопрос до одного абзаца (до ~800 символов).")
+    if len(question) > 1200:
+        await message.answer("Сожми описание примерно до одной–двух страниц чата.")
         return
 
-    await state.update_data(request_text=question)
+    await state.update_data(situation=question)
+    await state.set_state(LeadStates.express_name)
+    await message.answer(
+        "⚡️ <b>Экспресс-расклад</b>\n\n"
+        "Шаг 2/5 — напиши <b>имя</b>.\n\n"
+        "Отмена: /cancel",
+        reply_markup=InlineKeyboardMarkup(inline_keyboard=[
+            [InlineKeyboardButton(text="❌ Отмена", callback_data="express_spread")]
+        ]),
+    )
+
+
+@dp.message(LeadStates.express_name)
+async def express_name(message: Message, state: FSMContext):
+    name = (message.text or "").strip()
+    if len(name) < 2:
+        await message.answer("Напиши имя целиком — хотя бы 2 буквы.")
+        return
+    await state.update_data(client_name=name)
+    await state.set_state(LeadStates.express_birthdate)
+    await message.answer(
+        "⚡️ <b>Экспресс-расклад</b>\n\n"
+        f"Имя: <b>{h(name)}</b>\n\n"
+        "Шаг 3/5 — дата рождения в формате:\n"
+        "<code>ДД.ММ.ГГГГ</code>\n"
+        "Пример: <code>14.03.1995</code>\n\n"
+        "Отмена: /cancel",
+        reply_markup=InlineKeyboardMarkup(inline_keyboard=[
+            [InlineKeyboardButton(text="❌ Отмена", callback_data="express_spread")]
+        ]),
+    )
+
+
+@dp.message(LeadStates.express_birthdate)
+async def express_birthdate(message: Message, state: FSMContext):
+    raw = (message.text or "").strip()
+    try:
+        birth = datetime.strptime(raw, "%d.%m.%Y")
+        if birth.year < 1930 or birth > datetime.now():
+            raise ValueError("range")
+    except ValueError:
+        await message.answer(
+            "Не поняла дату. Пришли в формате <code>ДД.ММ.ГГГГ</code>\n"
+            "Пример: <code>14.03.1995</code>"
+        )
+        return
+
+    data = await state.get_data()
+    situation = data.get("situation", "—")
+    client_name = data.get("client_name", "—")
+    request_text = (
+        f"Имя: {client_name}\n"
+        f"Дата рождения: {raw}\n"
+        f"Ситуация / вопрос:\n{situation}"
+    )
+    await state.update_data(
+        client_birthdate=raw,
+        request_text=request_text,
+    )
     await state.set_state(LeadStates.express_format)
     await message.answer(
         "⚡️ <b>Экспресс-расклад</b>\n\n"
-        "Шаг 2/3 — как удобнее получить ответ?",
+        "Шаг 4/5 — как удобнее получить ответ?",
         reply_markup=express_format_kb(),
     )
 
@@ -2561,20 +2630,26 @@ async def express_choose_format(call: CallbackQuery, state: FSMContext):
         answer_label = "голосом (3–5 мин)"
 
     data = await state.get_data()
-    question = data.get("request_text", "—")
+    request_text = data.get("request_text", "—")
+    client_name = data.get("client_name", "—")
+    client_birthdate = data.get("client_birthdate", "—")
+    situation = data.get("situation", "—")
     order = {
         "product": "express",
         "topic": "Экспресс",
         "urgency": "До 24 часов после оплаты",
         "format_choice": format_choice,
-        "request_text": question,
+        "request_text": request_text,
         "answer_label": answer_label,
     }
     await state.update_data(**order, price=price)
     details = (
         "⚡️ <b>Экспресс-расклад</b>\n\n"
-        f"<b>Вопрос:</b> {h(question)}\n"
-        f"<b>Формат ответа:</b> {h(answer_label)}"
+        f"<b>Имя:</b> {h(client_name)}\n"
+        f"<b>Дата рождения:</b> {h(client_birthdate)}\n"
+        f"<b>Ситуация:</b> {h(situation)}\n"
+        f"<b>Формат ответа:</b> {h(answer_label)}\n\n"
+        "Расклад будет готов в течение 24 часов после оплаты."
     )
 
     if payments_enabled():
@@ -2607,7 +2682,7 @@ async def express_choose_format(call: CallbackQuery, state: FSMContext):
     await state.set_state(LeadStates.express_payment)
     text = (
         f"{details}\n\n"
-        f"Шаг 3/3 — оплата <b>{price} ₽</b>\n\n"
+        f"Шаг 5/5 — оплата <b>{price} ₽</b>\n\n"
         f"{PAYMENT_DETAILS}\n\n"
         "Когда перевод сделан — нажми кнопку ниже. "
         "Я подтвержу приём и назову срок ответа."
@@ -2727,7 +2802,7 @@ async def order_spread(call: CallbackQuery):
 3. Оплачиваешь
 4. Я делаю расклад и присылаю тебе подробное аудио (60 минут)
 
-Готов погрузиться в настоящий психологический разбор через Таро?"""
+Готова погрузиться в настоящий психологический разбор через Таро?"""
     kb = InlineKeyboardMarkup(inline_keyboard=[
         [InlineKeyboardButton(text="📝 Заявка на расклад", callback_data="lead_reading")],
         [InlineKeyboardButton(text="Написать в личку", url="https://t.me/taro_darinsight")],
