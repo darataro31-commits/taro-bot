@@ -18,7 +18,7 @@ from aiogram import Bot, Dispatcher, F
 from aiogram.filters import Command, CommandStart, CommandObject
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
-from aiogram.fsm.storage.memory import MemoryStorage
+from aiogram.fsm.storage.base import BaseStorage, StateType, StorageKey
 from aiogram.types import (
     Message,
     CallbackQuery,
@@ -62,7 +62,83 @@ DAILY_REMINDER_HOUR = int(os.getenv("DAILY_REMINDER_HOUR", "9") or "9")
 DAILY_REMINDER_MINUTE = int(os.getenv("DAILY_REMINDER_MINUTE", "0") or "0")
 
 bot = Bot(token=BOT_TOKEN, default=DefaultBotProperties(parse_mode="HTML"))
-dp = Dispatcher(storage=MemoryStorage())
+
+
+class SQLiteStorage(BaseStorage):
+    """Шаг анкеты хранится в bot_data.db и переживает перезапуск бота."""
+
+    def _key(self, key: StorageKey) -> str:
+        return (
+            f"{key.bot_id}:{key.chat_id}:{key.user_id}:"
+            f"{key.thread_id or 0}:{key.business_connection_id or ''}:{key.destiny}"
+        )
+
+    async def _ensure(self, db) -> None:
+        await db.execute("""
+            CREATE TABLE IF NOT EXISTS fsm (
+                key TEXT PRIMARY KEY,
+                state TEXT,
+                data TEXT NOT NULL DEFAULT '{}'
+            )
+        """)
+
+    async def close(self) -> None:
+        return None
+
+    async def set_state(self, key: StorageKey, state: StateType = None) -> None:
+        value = state.state if isinstance(state, State) else state
+        async with aiosqlite.connect(DB_PATH) as db:
+            await self._ensure(db)
+            await db.execute(
+                """
+                INSERT INTO fsm (key, state, data) VALUES (?, ?, '{}')
+                ON CONFLICT(key) DO UPDATE SET state = excluded.state
+                """,
+                (self._key(key), value),
+            )
+            await db.commit()
+
+    async def get_state(self, key: StorageKey) -> str | None:
+        async with aiosqlite.connect(DB_PATH) as db:
+            await self._ensure(db)
+            async with db.execute(
+                "SELECT state FROM fsm WHERE key = ?",
+                (self._key(key),),
+            ) as cur:
+                row = await cur.fetchone()
+                return row[0] if row else None
+
+    async def set_data(self, key: StorageKey, data) -> None:
+        payload = json.dumps(dict(data), ensure_ascii=False)
+        async with aiosqlite.connect(DB_PATH) as db:
+            await self._ensure(db)
+            await db.execute(
+                """
+                INSERT INTO fsm (key, state, data) VALUES (?, NULL, ?)
+                ON CONFLICT(key) DO UPDATE SET data = excluded.data
+                """,
+                (self._key(key), payload),
+            )
+            await db.commit()
+
+    async def get_data(self, key: StorageKey) -> dict:
+        async with aiosqlite.connect(DB_PATH) as db:
+            await self._ensure(db)
+            async with db.execute(
+                "SELECT data FROM fsm WHERE key = ?",
+                (self._key(key),),
+            ) as cur:
+                row = await cur.fetchone()
+        if not row or not row[0]:
+            return {}
+        try:
+            loaded = json.loads(row[0])
+        except json.JSONDecodeError:
+            return {}
+        return loaded if isinstance(loaded, dict) else {}
+
+
+dp = Dispatcher(storage=SQLiteStorage())
 scheduler = AsyncIOScheduler()
 
 
@@ -2371,11 +2447,13 @@ async def consult_text(message: Message, state: FSMContext):
 
 
 # ================= АДМИН-ПАНЕЛЬ =================
-def admin_kb(new_leads: int = 0, pending_pays: int = 0, reminders_on: int = 0):
+def admin_kb(new_leads: int = 0, pending_pays: int = 0, reminders_on: int = 0, ny_waiting: int = 0):
     leads_label = "📥 Заявки" + (f" · {new_leads} новых" if new_leads else "")
     pays_label = "💳 Оплаты" + (f" · {pending_pays} ждут" if pending_pays else "")
     rem_label = "☀️ Напоминания" + (f" · {reminders_on} вкл" if reminders_on else "")
+    ny_label = "🎄 Расклад 2027" + (f" · {ny_waiting} ждут голос" if ny_waiting else "")
     return InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text=ny_label, callback_data="admin_ny")],
         [InlineKeyboardButton(text=leads_label, callback_data="adm_leads:new")],
         [InlineKeyboardButton(text=pays_label, callback_data="admin_payments")],
         [InlineKeyboardButton(text=rem_label, callback_data="admin_reminders")],
@@ -2395,7 +2473,8 @@ async def admin_home_kb() -> InlineKeyboardMarkup:
             "SELECT COUNT(*) FROM payments WHERE status = 'pending'"
         ) as cur:
             pending_pays = int((await cur.fetchone())[0] or 0)
-    return admin_kb(counts.get("new", 0), pending_pays, reminders_on)
+    ny_waiting = await count_ny_waiting_voice()
+    return admin_kb(counts.get("new", 0), pending_pays, reminders_on, ny_waiting)
 
 
 @dp.callback_query(F.data == "admin_panel")
@@ -2408,7 +2487,8 @@ async def admin_panel(call: CallbackQuery, state: FSMContext):
         "🛠 <b>Админ-панель</b>\n\n"
         f"🆕 Новых заявок: <b>{counts.get('new', 0)}</b>\n"
         f"🔄 В работе: <b>{counts.get('in_progress', 0)}</b>\n"
-        f"✅ Готово: <b>{counts.get('done', 0)}</b>"
+        f"✅ Готово: <b>{counts.get('done', 0)}</b>\n"
+        f"🎄 Расклад 2027, ждут голос: <b>{await count_ny_waiting_voice()}</b>"
     )
     await safe_edit(call.message, text, await admin_home_kb())
     await call.answer()
@@ -3860,7 +3940,8 @@ async def admin_cmd(message: Message):
             "🛠 <b>Админ-панель</b>\n\n"
             f"🆕 Новых заявок: <b>{counts.get('new', 0)}</b>\n"
             f"🔄 В работе: <b>{counts.get('in_progress', 0)}</b>\n"
-            f"✅ Готово: <b>{counts.get('done', 0)}</b>",
+            f"✅ Готово: <b>{counts.get('done', 0)}</b>\n"
+            f"🎄 Расклад 2027, ждут голос: <b>{await count_ny_waiting_voice()}</b>",
             reply_markup=await admin_home_kb(),
         )
 
@@ -3944,12 +4025,17 @@ def ny_pay_kb(order_id: int) -> InlineKeyboardMarkup:
     ])
 
 
-def ny_admin_kb(order_id: int) -> InlineKeyboardMarkup:
-    return InlineKeyboardMarkup(inline_keyboard=[
+def ny_admin_kb(order_id: int, user_id: int | None = None) -> InlineKeyboardMarkup:
+    rows = []
+    if user_id:
+        rows.append([InlineKeyboardButton(text="Написать", url=f"tg://user?id={user_id}")])
+    rows.extend([
         [InlineKeyboardButton(text="Оплата получена", callback_data=f"ny_adm_paid:{order_id}")],
         [InlineKeyboardButton(text="Ответ отправлен", callback_data=f"ny_adm_sent:{order_id}")],
         [InlineKeyboardButton(text="Закрыть без оплаты", callback_data=f"ny_adm_close:{order_id}")],
+        [InlineKeyboardButton(text="К списку 2027", callback_data="admin_ny")],
     ])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
 def ny_accept_text() -> str:
@@ -3988,6 +4074,30 @@ async def open_ny_offer(
         await safe_edit(message, NY_OFFER_TEXT, ny_offer_kb())
     else:
         await message.answer(NY_OFFER_TEXT, reply_markup=ny_offer_kb())
+
+
+async def count_ny_waiting_voice() -> int:
+    async with aiosqlite.connect(DB_PATH) as db:
+        async with db.execute(
+            "SELECT COUNT(*) FROM ny_orders WHERE status = 'paid'"
+        ) as cur:
+            row = await cur.fetchone()
+            return int(row[0] or 0) if row else 0
+
+
+async def list_ny_waiting_voice(limit: int = 20) -> list[dict]:
+    async with aiosqlite.connect(DB_PATH) as db:
+        db.row_factory = aiosqlite.Row
+        async with db.execute(
+            """
+            SELECT * FROM ny_orders
+            WHERE status = 'paid'
+            ORDER BY id
+            LIMIT ?
+            """,
+            (limit,),
+        ) as cur:
+            return [dict(row) for row in await cur.fetchall()]
 
 
 async def get_ny_order(order_id: int) -> dict | None:
@@ -4094,7 +4204,7 @@ async def notify_admin_ny(order_id: int, title: str):
         await bot.send_message(
             ADMIN_ID,
             ny_admin_text(order, title),
-            reply_markup=ny_admin_kb(order_id),
+            reply_markup=ny_admin_kb(order_id, order["user_id"]),
         )
     except Exception:
         logging.exception("Не удалось отправить заявку на расклад 2027 админу")
@@ -4237,10 +4347,66 @@ async def ny_admin_set_status(call: CallbackQuery, status: str, title: str):
     try:
         await call.message.edit_text(
             ny_admin_text(updated, title),
-            reply_markup=ny_admin_kb(order_id),
+            reply_markup=ny_admin_kb(order_id, updated["user_id"] if updated else None),
         )
     except TelegramBadRequest:
         pass
+
+
+@dp.callback_query(F.data == "admin_ny")
+async def admin_ny_list(call: CallbackQuery):
+    if call.from_user.id != ADMIN_ID:
+        await call.answer("Нет доступа", show_alert=True)
+        return
+    orders = await list_ny_waiting_voice()
+    if not orders:
+        text = "🎄 <b>Расклад 2027</b>\n\nОплаченных заявок, которые ждут голосовой ответ, нет."
+        buttons = [[InlineKeyboardButton(text="↩️ В админку", callback_data="admin_panel")]]
+    else:
+        lines = [
+            "🎄 <b>Расклад 2027</b>",
+            "",
+            "Оплатили, голос ещё не отмечен:",
+            "",
+        ]
+        buttons = []
+        for order in orders:
+            uname = f"@{order['username']}" if order.get("username") else "без username"
+            lines.append(
+                f"#{order['id']} · {h(uname)}\n{h(order.get('request_text') or '—')}"
+            )
+            buttons.append([
+                InlineKeyboardButton(
+                    text=f"#{order['id']} · {uname}",
+                    callback_data=f"ny_adm_card:{order['id']}",
+                ),
+                InlineKeyboardButton(
+                    text="Написать",
+                    url=f"tg://user?id={order['user_id']}",
+                ),
+            ])
+        buttons.append([InlineKeyboardButton(text="↩️ В админку", callback_data="admin_panel")])
+        text = "\n\n".join(lines)
+    await safe_edit(call.message, text[:3900], InlineKeyboardMarkup(inline_keyboard=buttons))
+    await call.answer()
+
+
+@dp.callback_query(F.data.startswith("ny_adm_card:"))
+async def admin_ny_card(call: CallbackQuery):
+    if call.from_user.id != ADMIN_ID:
+        await call.answer("Нет доступа", show_alert=True)
+        return
+    order_id = int(call.data.split(":")[1])
+    order = await get_ny_order(order_id)
+    if not order:
+        await call.answer("Заявка не найдена", show_alert=True)
+        return
+    await safe_edit(
+        call.message,
+        ny_admin_text(order, "Расклад 2027"),
+        ny_admin_kb(order_id, order["user_id"]),
+    )
+    await call.answer()
 
 
 @dp.callback_query(F.data.startswith("ny_adm_paid:"))
@@ -4305,6 +4471,30 @@ async def on_startup():
         dt = datetime.fromisoformat(send_at)
         if dt > datetime.now():
             scheduler.add_job(do_scheduled_broadcast, "date", run_date=dt, args=[text])
+
+
+@dp.message()
+async def unknown_message(message: Message, state: FSMContext):
+    if await state.get_state():
+        await message.answer("Продолжи анкету текстом или нажми /cancel.")
+        return
+    if not await check_subscriptions(message.from_user.id):
+        await message.answer(CHANNEL_OPEN_STEPS, reply_markup=get_subscribe_keyboard())
+        return
+    rows = [
+        [InlineKeyboardButton(text="⚡️ Экспресс · одна ситуация", callback_data="express_spread")],
+    ]
+    if ny_orders_open():
+        rows.append([
+            InlineKeyboardButton(text="✨ Что взять с собой в 2027", callback_data="ny_offer"),
+        ])
+    rows.append([InlineKeyboardButton(text="↩️ В меню", callback_data="back_to_main")])
+    await message.answer(
+        "Я получила сообщение. Здесь я не разбираю вопрос сразу в переписке.\n\n"
+        "Можно открыть меню или сразу взять экспресс — "
+        "тогда я отвечу голосом на 10–15 минут в течение 24 часов.",
+        reply_markup=InlineKeyboardMarkup(inline_keyboard=rows),
+    )
 
 
 async def main():
