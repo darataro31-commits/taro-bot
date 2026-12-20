@@ -46,8 +46,7 @@ CHANNEL_OPEN_STEPS = (
 )
 DB_PATH = "bot_data.db"
 MINI_SPREAD_DAILY_LIMIT = 3  # бесплатных мини-раскладов в сутки
-EXPRESS_PRICE_TEXT = 690  # экспресс: ответ текстом
-EXPRESS_PRICE_VOICE = 990  # экспресс: голос 3–5 мин
+EXPRESS_PRICE = 990  # экспресс: голос 10–15 мин
 ARCAN_PRICE = 399
 PROFILE_PRICE = 5475
 PAYMENT_RETURN_URL = os.getenv("PAYMENT_RETURN_URL", "https://t.me/Darinsight_bot").strip()
@@ -587,7 +586,7 @@ def success_text_for_order(order: dict, lead_id: int) -> str:
         deadline = express_deadline_str()
         return (
             f"✅ <b>Оплата прошла.</b> Заявка #{lead_id} принята.\n\n"
-            f"Ситуация зафиксирована. Расклад будет готов "
+            f"Голосовой ответ на 10–15 минут будет готов "
             f"<b>до {deadline}</b> (в течение 24 часов).\n\n"
             "Статус можно смотреть в «Мои заказы»."
         )
@@ -740,7 +739,7 @@ def get_subscribe_keyboard():
 def after_value_kb(back_callback: str = "tarot_section"):
     """После бесплатной ценности — сначала экспресс, не сразу дорогой расклад."""
     return InlineKeyboardMarkup(inline_keyboard=[
-        [InlineKeyboardButton(text="⚡️ Экспресс · 690–990 ₽", callback_data="express_spread")],
+        [InlineKeyboardButton(text="⚡️ Экспресс · 990 ₽", callback_data="express_spread")],
         [InlineKeyboardButton(text="📅 Аркан месяца — 399 ₽", callback_data="month_arcan")],
         [InlineKeyboardButton(text="↩️ Назад", callback_data=back_callback)]
     ])
@@ -748,7 +747,7 @@ def after_value_kb(back_callback: str = "tarot_section"):
 
 def reel_gift_kb():
     return InlineKeyboardMarkup(inline_keyboard=[
-        [InlineKeyboardButton(text="⚡️ Экспресс · 690–990 ₽", callback_data="express_spread")],
+        [InlineKeyboardButton(text="⚡️ Экспресс · 990 ₽", callback_data="express_spread")],
         [InlineKeyboardButton(text="📅 Аркан месяца — 399 ₽", callback_data="month_arcan")],
         [InlineKeyboardButton(text="🎴 В главное меню", callback_data="back_to_main")]
     ])
@@ -757,7 +756,7 @@ def reel_gift_kb():
 def lead_chooser_kb():
     """Выбор типа заявки с главного меню."""
     return InlineKeyboardMarkup(inline_keyboard=[
-        [InlineKeyboardButton(text="⚡️ Экспресс-расклад · 690–990 ₽", callback_data="express_spread")],
+        [InlineKeyboardButton(text="⚡️ Экспресс-расклад · 990 ₽", callback_data="express_spread")],
         [InlineKeyboardButton(text="🎧 Аудио-расклад Таро · от 2500 ₽", callback_data="lead_reading")],
         [InlineKeyboardButton(text="📅 Аркан месяца · 399 ₽", callback_data="lead_arcan")],
         [InlineKeyboardButton(text="🪴 Консультация психолога · от 3000 ₽", callback_data="lead_consult")],
@@ -768,11 +767,7 @@ def lead_chooser_kb():
 def express_format_kb():
     return InlineKeyboardMarkup(inline_keyboard=[
         [InlineKeyboardButton(
-            text=f"✍️ Ответ текстом — {EXPRESS_PRICE_TEXT} ₽",
-            callback_data="express_fmt_text",
-        )],
-        [InlineKeyboardButton(
-            text=f"🎙 Голос 3–5 мин — {EXPRESS_PRICE_VOICE} ₽",
+            text=f"🎙 Голос 10–15 мин — {EXPRESS_PRICE} ₽",
             callback_data="express_fmt_voice",
         )],
         [InlineKeyboardButton(text="❌ Отмена", callback_data="express_spread")],
@@ -1630,7 +1625,14 @@ async def main_menu_kb(user_id: int) -> InlineKeyboardMarkup:
         else "☀️ Утреннее напоминание"
     )
     left = await mini_spread_remaining(user_id)
-    kb = InlineKeyboardMarkup(inline_keyboard=[
+    rows = []
+    if ny_orders_open():
+        rows.append([InlineKeyboardButton(
+            text="✨ Что взять с собой в 2027",
+            callback_data="ny_offer",
+            style="primary",
+        )])
+    rows.extend([
         [InlineKeyboardButton(text="🃏 Карта дня · бесплатно", callback_data="card_of_day")],
         [InlineKeyboardButton(
             text=f"✨ Мини-расклад · бесплатно ({left}/{MINI_SPREAD_DAILY_LIMIT})",
@@ -1643,6 +1645,7 @@ async def main_menu_kb(user_id: int) -> InlineKeyboardMarkup:
         [InlineKeyboardButton(text=reminder_label, callback_data="daily_reminder_settings")],
         [InlineKeyboardButton(text="ℹ️ Обо мне / Помощь", callback_data="about")],
     ])
+    kb = InlineKeyboardMarkup(inline_keyboard=rows)
     if user_id == ADMIN_ID:
         kb.inline_keyboard.append(
             [InlineKeyboardButton(text="🛠 Админ-панель", callback_data="admin_panel")]
@@ -1660,6 +1663,19 @@ async def show_main_menu(target: Message, user_id: int, edit: bool = False):
         "• быстро — экспресс по одной ситуации, ответ за 24 часа\n"
         "• глубже — аудио-расклад на 60 минут или консультация"
     )
+    if ny_orders_open():
+        text = (
+            "🎴 <b>Главное меню</b>\n\n"
+            "✨ <b>До 29 декабря:</b> расклад «Что взять с собой в 2027».\n"
+            "Голос на 10–15 минут · 1290 ₽ · ответ до 30 декабря.\n\n"
+            "Я Дарья. Здесь можно спокойно посмотреть на ситуацию через карты "
+            "или записаться к психологу.\n\n"
+            "<b>С чего начать:</b>\n"
+            "• расклад на 2027 — кнопка сверху\n"
+            "• бесплатно — карта дня или мини-расклад\n"
+            "• быстро — экспресс по одной ситуации, ответ за 24 часа\n"
+            "• глубже — аудио-расклад на 60 минут или консультация"
+        )
     kb = await main_menu_kb(user_id)
     if edit:
         await safe_edit(target, text, kb)
@@ -2999,7 +3015,7 @@ async def tarot_section(call: CallbackQuery):
             text=f"✨ Мини-расклад · бесплатно ({left}/{MINI_SPREAD_DAILY_LIMIT})",
             callback_data="mini_spread_intro"
         )],
-        [InlineKeyboardButton(text="⚡️ Экспресс-расклад · 690–990 ₽", callback_data="express_spread")],
+        [InlineKeyboardButton(text="⚡️ Экспресс-расклад · 990 ₽", callback_data="express_spread")],
         [InlineKeyboardButton(text="📅 Аркан месяца — 399 ₽", callback_data="month_arcan")],
         [InlineKeyboardButton(text="💳 Личный расклад · от 2500 ₽", callback_data="order_spread")],
         [InlineKeyboardButton(text="🎂 Таро-профиль — 5475 ₽", callback_data="birth_profile")],
@@ -3220,7 +3236,7 @@ async def mini_spread_intro(call: CallbackQuery):
             "Если нужен ответ на свою ситуацию — можно взять экспресс."
         )
         kb = InlineKeyboardMarkup(inline_keyboard=[
-            [InlineKeyboardButton(text="⚡️ Экспресс · 690–990 ₽", callback_data="express_spread")],
+            [InlineKeyboardButton(text="⚡️ Экспресс · 990 ₽", callback_data="express_spread")],
             [InlineKeyboardButton(text="📅 Аркан месяца — 399 ₽", callback_data="month_arcan")],
             [InlineKeyboardButton(text="↩️ В меню", callback_data="back_to_main")]
         ])
@@ -3254,7 +3270,7 @@ async def mini_spread(call: CallbackQuery):
             "Если нужен ответ на свою ситуацию — можно взять экспресс."
         )
         kb = InlineKeyboardMarkup(inline_keyboard=[
-            [InlineKeyboardButton(text="⚡️ Экспресс-расклад · 690–990 ₽", callback_data="express_spread")],
+            [InlineKeyboardButton(text="⚡️ Экспресс-расклад · 990 ₽", callback_data="express_spread")],
             [InlineKeyboardButton(text="📝 Заявка на расклад", callback_data="lead_reading")],
             [InlineKeyboardButton(text="📅 Аркан месяца — 399 ₽", callback_data="month_arcan")],
             [InlineKeyboardButton(text="↩️ В меню", callback_data="back_to_main")]
@@ -3274,7 +3290,7 @@ async def mini_spread(call: CallbackQuery):
     )
 
     rows = [
-        [InlineKeyboardButton(text="⚡️ Экспресс-расклад · 690–990 ₽", callback_data="express_spread")],
+        [InlineKeyboardButton(text="⚡️ Экспресс-расклад · 990 ₽", callback_data="express_spread")],
         [InlineKeyboardButton(text="📝 Заявка на расклад", callback_data="lead_reading")],
         [InlineKeyboardButton(text="📅 Аркан месяца — 399 ₽", callback_data="month_arcan")],
     ]
@@ -3296,17 +3312,17 @@ async def express_spread(call: CallbackQuery, state: FSMContext):
     text = (
         "⚡️ <b>Экспресс-расклад</b>\n\n"
         "<b>Что получишь:</b> разбор одной ситуации на 1–3 картах. "
-        "Ответ текстом или голосом на 3–5 минут. "
+        "Ответ голосом на 10–15 минут. "
         "Это не предсказание судьбы, а ясный взгляд на то, что сейчас важно.\n\n"
         "<b>Как выглядит ответ:</b>\n"
         "«Сейчас ты стоишь между привычным и новым. "
         "Карты показывают, что решение уже почти принято, "
         "а сомнение держит страх ошибиться. "
         "Опора — назвать один следующий шаг, не весь план.»\n\n"
-        "<b>5 шагов:</b> ситуация → имя → дата рождения → формат ответа → оплата.\n"
+        "<b>4 шага:</b> ситуация → имя → дата рождения → оплата.\n"
         "Чем подробнее ситуация, тем конкретнее ответ.\n\n"
-        f"<b>Цена:</b> текст — {EXPRESS_PRICE_TEXT} ₽ · "
-        f"голос — {EXPRESS_PRICE_VOICE} ₽\n"
+        f"<b>Цена:</b> {EXPRESS_PRICE} ₽\n"
+        "<b>Длительность:</b> голосовое сообщение на 10–15 минут\n"
         "<b>Срок:</b> в течение 24 часов после оплаты.\n\n"
         "Если хочется глубже — есть аудио-расклад на 60 минут.\n\n"
         "❌ Не работаю с темами смерти, здоровья и беременности."
@@ -3330,7 +3346,7 @@ async def lead_express(call: CallbackQuery, state: FSMContext):
     await safe_edit(
         call.message,
         "⚡️ <b>Экспресс-расклад</b>\n\n"
-        "Шаг 1/5 — опиши <b>ситуацию и вопрос</b>.\n\n"
+        "Шаг 1/4 — опиши <b>ситуацию и вопрос</b>.\n\n"
         "Чем подробнее расскажешь контекст — тем конкретнее будет ответ.\n\n"
         "Хорошо: что происходит, кто участвует, что уже пробовала, "
         "какой выбор стоит сейчас.\n"
@@ -3362,7 +3378,7 @@ async def express_question(message: Message, state: FSMContext):
     await state.set_state(LeadStates.express_name)
     await message.answer(
         "⚡️ <b>Экспресс-расклад</b>\n\n"
-        "Шаг 2/5 — напиши <b>имя</b>.\n\n"
+        "Шаг 2/4 — напиши <b>имя</b>.\n\n"
         "Отмена: /cancel",
         reply_markup=InlineKeyboardMarkup(inline_keyboard=[
             [InlineKeyboardButton(text="❌ Отмена", callback_data="express_spread")]
@@ -3384,7 +3400,7 @@ async def express_name(message: Message, state: FSMContext):
     await message.answer(
         "⚡️ <b>Экспресс-расклад</b>\n\n"
         f"Имя: <b>{h(name)}</b>\n\n"
-        "Шаг 3/5 — дата рождения в формате:\n"
+        "Шаг 3/4 — дата рождения в формате:\n"
         "<code>ДД.ММ.ГГГГ</code>\n"
         "Пример: <code>14.03.1995</code>\n\n"
         "Отмена: /cancel",
@@ -3423,25 +3439,12 @@ async def express_birthdate(message: Message, state: FSMContext):
         client_birthdate=raw,
         request_text=request_text,
     )
-    await state.set_state(LeadStates.express_format)
-    await message.answer(
-        "⚡️ <b>Экспресс-расклад</b>\n\n"
-        "Шаг 4/5 — как удобнее получить ответ?",
-        reply_markup=express_format_kb(),
-    )
+    await offer_express_payment(message, message.from_user, state)
 
 
-@dp.callback_query(F.data.in_({"express_fmt_text", "express_fmt_voice"}), LeadStates.express_format)
-async def express_choose_format(call: CallbackQuery, state: FSMContext):
-    if call.data == "express_fmt_text":
-        price = EXPRESS_PRICE_TEXT
-        format_choice = f"Экспресс · текст · {price} ₽"
-        answer_label = "текстом"
-    else:
-        price = EXPRESS_PRICE_VOICE
-        format_choice = f"Экспресс · голос 3–5 мин · {price} ₽"
-        answer_label = "голосом (3–5 мин)"
-
+async def offer_express_payment(message: Message, user, state: FSMContext):
+    price = EXPRESS_PRICE
+    answer_label = "голосом (10–15 мин)"
     data = await state.get_data()
     request_text = data.get("request_text", "—")
     client_name = data.get("client_name", "—")
@@ -3451,7 +3454,7 @@ async def express_choose_format(call: CallbackQuery, state: FSMContext):
         "product": "express",
         "topic": "Экспресс",
         "urgency": "До 24 часов после оплаты",
-        "format_choice": format_choice,
+        "format_choice": f"Экспресс · голос 10–15 мин · {price} ₽",
         "request_text": request_text,
         "answer_label": answer_label,
     }
@@ -3461,14 +3464,15 @@ async def express_choose_format(call: CallbackQuery, state: FSMContext):
         f"<b>Имя:</b> {h(client_name)}\n"
         f"<b>Дата рождения:</b> {h(client_birthdate)}\n"
         f"<b>Ситуация:</b> {h(situation)}\n"
-        f"<b>Формат ответа:</b> {h(answer_label)}\n\n"
+        f"<b>Формат ответа:</b> {h(answer_label)}\n"
+        "<b>Длительность:</b> голосовое сообщение на 10–15 минут\n\n"
         "Расклад будет готов в течение 24 часов после оплаты."
     )
 
     if payments_enabled():
         try:
             text, kb = await create_payment_offer(
-                call.from_user,
+                user,
                 amount=price,
                 description=f"Экспресс-расклад, {answer_label}",
                 order=order,
@@ -3477,25 +3481,22 @@ async def express_choose_format(call: CallbackQuery, state: FSMContext):
             )
         except PaymentError:
             logging.exception("Не удалось создать платёж ЮMoney")
-            await call.answer("Не удалось открыть оплату", show_alert=True)
-            await safe_edit(
-                call.message,
-                details + "\n\nНе получилось открыть оплату. Нажми формат ещё раз или напиши в личку.",
-                InlineKeyboardMarkup(inline_keyboard=[
+            await message.answer(
+                details + "\n\nНе получилось открыть оплату. Напиши в личку.",
+                reply_markup=InlineKeyboardMarkup(inline_keyboard=[
                     [InlineKeyboardButton(text="💬 Написать", url="https://t.me/taro_darinsight")],
                     [InlineKeyboardButton(text="❌ Отмена", callback_data="express_spread")],
                 ]),
             )
             return
         await state.clear()
-        await safe_edit(call.message, text, kb)
-        await call.answer()
+        await message.answer(text, reply_markup=kb)
         return
 
     await state.set_state(LeadStates.express_payment)
     text = (
         f"{details}\n\n"
-        f"Шаг 5/5 — оплата <b>{price} ₽</b>\n\n"
+        f"Шаг 4/4 — оплата <b>{price} ₽</b>\n\n"
         f"{PAYMENT_DETAILS}\n\n"
         "Когда перевод сделан — нажми кнопку ниже. "
         "Я подтвержу приём и назову срок ответа."
@@ -3505,15 +3506,24 @@ async def express_choose_format(call: CallbackQuery, state: FSMContext):
         [InlineKeyboardButton(text="💬 Реквизиты в личку", url="https://t.me/taro_darinsight")],
         [InlineKeyboardButton(text="❌ Отмена", callback_data="express_spread")],
     ])
-    await safe_edit(call.message, text, kb)
+    await message.answer(text, reply_markup=kb)
+
+
+@dp.callback_query(F.data.in_({"express_fmt_text", "express_fmt_voice"}))
+async def express_choose_format(call: CallbackQuery, state: FSMContext):
+    data = await state.get_data()
+    if not data.get("request_text"):
+        await call.answer("Сначала оформи экспресс заново", show_alert=True)
+        return
     await call.answer()
+    await offer_express_payment(call.message, call.from_user, state)
 
 
 @dp.callback_query(F.data == "express_paid", LeadStates.express_payment)
 async def express_paid(call: CallbackQuery, state: FSMContext):
     data = await state.get_data()
     question = data.get("request_text", "—")
-    price = data.get("price", EXPRESS_PRICE_TEXT)
+    price = data.get("price", EXPRESS_PRICE)
     deadline = express_deadline_str()
     source = await get_user_source(call.from_user.id)
 
@@ -3700,7 +3710,7 @@ async def about(call: CallbackQuery):
 Я очень люблю свою работу и подхожу к ней с большой заботой. Здесь нет резких «пробиваний» и травматичных разборок — только уважение к вашему темпу, поддержка и постепенное движение к изменениям.
 
 <b>Что можно заказать в боте:</b>
-• <b>Экспресс-расклад</b> — 1 вопрос, ответ за 24 ч · 690–990 ₽
+• <b>Экспресс-расклад</b> — 1 вопрос, голос 10–15 мин, ответ за 24 ч · 990 ₽
 • <b>Консультация психолога</b> (гештальт) — 50 мин / 3000 ₽ или 100 мин / 6000 ₽
 • <b>Аудио-расклад Таро</b> — от 2500 ₽
 • <b>Таро-профиль</b> по дате рождения — 5475 ₽
@@ -3753,6 +3763,12 @@ async def my_orders(call: CallbackQuery):
         ]),
     )
     await call.answer()
+
+
+@dp.callback_query(F.data == "ny_offer")
+async def ny_offer_button(call: CallbackQuery, state: FSMContext):
+    await call.answer()
+    await open_ny_offer(call.message, call.from_user.id, state)
 
 
 @dp.callback_query(F.data == "back_to_main")
