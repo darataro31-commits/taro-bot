@@ -1667,7 +1667,7 @@ async def show_main_menu(target: Message, user_id: int, edit: bool = False):
         text = (
             "🎴 <b>Главное меню</b>\n\n"
             "✨ <b>До 29 декабря:</b> расклад «Что взять с собой в 2027».\n"
-            "Голос на 10–15 минут · 1290 ₽ · ответ до 30 декабря.\n\n"
+            "Голос на 10–15 минут · ответ до 30 декабря.\n\n"
             "Я Дарья. Здесь можно спокойно посмотреть на ситуацию через карты "
             "или записаться к психологу.\n\n"
             "<b>С чего начать:</b>\n"
@@ -3768,7 +3768,7 @@ async def my_orders(call: CallbackQuery):
 @dp.callback_query(F.data == "ny_offer")
 async def ny_offer_button(call: CallbackQuery, state: FSMContext):
     await call.answer()
-    await open_ny_offer(call.message, call.from_user.id, state)
+    await open_ny_offer(call.message, call.from_user.id, state, edit=True)
 
 
 @dp.callback_query(F.data == "back_to_main")
@@ -3960,15 +3960,32 @@ def ny_accept_text() -> str:
     )
 
 
-async def open_ny_offer(message: Message, user_id: int, state: FSMContext | None = None):
+def ny_offer_kb() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="↩️ В меню", callback_data="back_to_main")],
+    ])
+
+
+async def open_ny_offer(
+    message: Message,
+    user_id: int,
+    state: FSMContext | None = None,
+    edit: bool = False,
+):
     if not ny_orders_open():
         if state:
             await state.clear()
-        await message.answer(NY_CLOSED_TEXT, reply_markup=ny_closed_kb())
+        if edit:
+            await safe_edit(message, NY_CLOSED_TEXT, ny_closed_kb())
+        else:
+            await message.answer(NY_CLOSED_TEXT, reply_markup=ny_closed_kb())
         return
     if state:
         await state.set_state(NyStates.waiting_application)
-    await message.answer(NY_OFFER_TEXT)
+    if edit:
+        await safe_edit(message, NY_OFFER_TEXT, ny_offer_kb())
+    else:
+        await message.answer(NY_OFFER_TEXT, reply_markup=ny_offer_kb())
 
 
 async def get_ny_order(order_id: int) -> dict | None:
