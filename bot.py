@@ -61,6 +61,21 @@ PAYMENT_DETAILS = os.getenv(
 DAILY_REMINDER_HOUR = int(os.getenv("DAILY_REMINDER_HOUR", "9") or "9")
 DAILY_REMINDER_MINUTE = int(os.getenv("DAILY_REMINDER_MINUTE", "0") or "0")
 
+# Короткое описание — страница бота и превью ссылки, до 120 символов.
+BOT_SHORT_DESCRIPTION = (
+    "Таро и психология. Бесплатно карта дня и мини-расклад. "
+    "Экспресс голосом и консультация."
+)
+# Полное описание — пустой чат до Start, до 512 символов.
+BOT_DESCRIPTION = (
+    "Я Дарья. Здесь можно спокойно посмотреть на ситуацию через карты "
+    "или записаться к психологу.\n\n"
+    "Бесплатно — карта дня и мини-расклад.\n"
+    "Быстро — экспресс по одной ситуации, ответ голосом за 24 часа.\n"
+    "Глубже — аудио-расклад на 60 минут или консультация.\n\n"
+    "Нажми Start, чтобы открыть меню."
+)
+
 bot = Bot(token=BOT_TOKEN, default=DefaultBotProperties(parse_mode="HTML"))
 
 
@@ -810,6 +825,24 @@ def get_subscribe_keyboard():
         [InlineKeyboardButton(text="📢 Открыть канал @darinsight", url="https://t.me/darinsight")],
         [InlineKeyboardButton(text="✅ Я добавила канал", callback_data="check_sub")]
     ])
+
+
+def ny_offer_row() -> list[InlineKeyboardButton] | None:
+    """Кнопка расклада 2027, пока набор открыт."""
+    if not ny_orders_open():
+        return None
+    return [InlineKeyboardButton(
+        text="✨ Что взять с собой в 2027",
+        callback_data="ny_offer",
+        style="primary",
+    )]
+
+
+def with_ny_offer(rows: list) -> list:
+    row = ny_offer_row()
+    if row:
+        rows.insert(0, row)
+    return rows
 
 
 def after_value_kb(back_callback: str = "tarot_section"):
@@ -1714,7 +1747,7 @@ async def main_menu_kb(user_id: int) -> InlineKeyboardMarkup:
             text=f"✨ Мини-расклад · бесплатно ({left}/{MINI_SPREAD_DAILY_LIMIT})",
             callback_data="mini_spread_intro",
         )],
-        [InlineKeyboardButton(text="⚡️ Экспресс · одна ситуация", callback_data="express_spread")],
+        [InlineKeyboardButton(text="⚡️ Экспресс · голос · 990 ₽", callback_data="express_spread")],
         [InlineKeyboardButton(text="🔮 Все расклады Таро", callback_data="tarot_section")],
         [InlineKeyboardButton(text="🧠 Психология", callback_data="psychology_section")],
         [InlineKeyboardButton(text="📦 Мои заказы", callback_data="my_orders")],
@@ -3192,6 +3225,7 @@ async def send_card_of_day(call: CallbackQuery):
                 callback_data="daily_reminder_on",
             )],
         )
+    kb.inline_keyboard[:] = with_ny_offer(kb.inline_keyboard)
     await safe_edit(call.message, text, kb)
     await call.answer()
 
@@ -3315,11 +3349,11 @@ async def mini_spread_intro(call: CallbackQuery):
             "Завтра снова будет доступно.\n"
             "Если нужен ответ на свою ситуацию — можно взять экспресс."
         )
-        kb = InlineKeyboardMarkup(inline_keyboard=[
+        kb = InlineKeyboardMarkup(inline_keyboard=with_ny_offer([
             [InlineKeyboardButton(text="⚡️ Экспресс · 990 ₽", callback_data="express_spread")],
             [InlineKeyboardButton(text="📅 Аркан месяца — 399 ₽", callback_data="month_arcan")],
-            [InlineKeyboardButton(text="↩️ В меню", callback_data="back_to_main")]
-        ])
+            [InlineKeyboardButton(text="↩️ В меню", callback_data="back_to_main")],
+        ]))
         await safe_edit(call.message, text, kb)
         await call.answer()
         return
@@ -3349,12 +3383,12 @@ async def mini_spread(call: CallbackQuery):
             f"Бесплатный лимит на сегодня исчерпан ({MINI_SPREAD_DAILY_LIMIT}/{MINI_SPREAD_DAILY_LIMIT}).\n\n"
             "Если нужен ответ на свою ситуацию — можно взять экспресс."
         )
-        kb = InlineKeyboardMarkup(inline_keyboard=[
+        kb = InlineKeyboardMarkup(inline_keyboard=with_ny_offer([
             [InlineKeyboardButton(text="⚡️ Экспресс-расклад · 990 ₽", callback_data="express_spread")],
             [InlineKeyboardButton(text="📝 Заявка на расклад", callback_data="lead_reading")],
             [InlineKeyboardButton(text="📅 Аркан месяца — 399 ₽", callback_data="month_arcan")],
-            [InlineKeyboardButton(text="↩️ В меню", callback_data="back_to_main")]
-        ])
+            [InlineKeyboardButton(text="↩️ В меню", callback_data="back_to_main")],
+        ]))
         await safe_edit(call.message, text, kb)
         return
 
@@ -3369,11 +3403,11 @@ async def mini_spread(call: CallbackQuery):
         f"Осталось сегодня: <b>{left_after}</b> из {MINI_SPREAD_DAILY_LIMIT}"
     )
 
-    rows = [
+    rows = with_ny_offer([
         [InlineKeyboardButton(text="⚡️ Экспресс-расклад · 990 ₽", callback_data="express_spread")],
         [InlineKeyboardButton(text="📝 Заявка на расклад", callback_data="lead_reading")],
         [InlineKeyboardButton(text="📅 Аркан месяца — 399 ₽", callback_data="month_arcan")],
-    ]
+    ])
     if left_after > 0:
         rows.append([InlineKeyboardButton(text="🔄 Ещё один расклад", callback_data="mini_spread")])
     else:
@@ -3806,33 +3840,108 @@ async def about(call: CallbackQuery):
     await safe_edit(call.message, text, kb)
 
 
+def payment_order_data(pay: dict) -> dict:
+    try:
+        data = json.loads(pay.get("order_json") or "{}")
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def is_ny_lead(lead: dict) -> bool:
+    topic = (lead.get("topic") or "").strip().lower()
+    return "2027" in topic or "взять с собой" in topic
+
+
+def lead_voice_wait_line(lead: dict) -> str:
+    topic = (lead.get("topic") or "").lower()
+    fmt = (lead.get("format") or "").lower()
+    is_express = "экспресс" in topic or "экспресс" in fmt
+    if not is_express:
+        return ""
+    status = lead.get("status") or "new"
+    if status == "done":
+        return "Голос уже отправлен."
+    if status == "canceled":
+        return ""
+    urgency = lead.get("urgency") or ""
+    if "отвечу до" in urgency:
+        deadline = urgency.split("отвечу до", 1)[1].strip()
+        return f"Голос пришлю до {h(deadline)}."
+    return "Голос пришлю в течение 24 часов после оплаты."
+
+
+def ny_order_user_block(order: dict) -> str:
+    created = (order.get("created_at") or "")[:16].replace("T", " ")
+    status = order.get("status")
+    title = "Что взять с собой в 2027"
+    if status in ("awaiting_payment", "payment_sent"):
+        head = f"⏳ Ждёт оплату · {title} · {NY_PRICE} ₽"
+        wait = "После оплаты голос на 10–15 минут пришлю до 30 декабря."
+    elif status == "paid":
+        head = f"🎙 Оплачено · {title}"
+        wait = "Голос на 10–15 минут пришлю до 30 декабря."
+    elif status == "answer_sent":
+        head = f"✅ Ответ отправлен · {title}"
+        wait = "Голос уже отправлен."
+    else:
+        head = f"{h(NY_STATUS_LABELS.get(status, status))} · {title}"
+        wait = ""
+    lines = [head]
+    if wait:
+        lines.append(wait)
+    if created:
+        lines.append(h(created))
+    return "\n".join(lines)
+
+
 @dp.callback_query(F.data == "my_orders")
 async def my_orders(call: CallbackQuery):
-    leads = await list_user_leads(call.from_user.id)
-    payments = await list_user_open_payments(call.from_user.id)
-    if not leads and not payments:
+    leads = [
+        lead for lead in await list_user_leads(call.from_user.id)
+        if not is_ny_lead(lead)
+    ]
+    payments = [
+        pay for pay in await list_user_open_payments(call.from_user.id)
+        if payment_order_data(pay).get("product") != "ny2027"
+    ]
+    ny_orders = await list_user_ny_orders(call.from_user.id)
+    if not leads and not payments and not ny_orders:
         text = (
             "📦 <b>Мои заказы</b>\n\n"
-            "Пока пусто. Когда оформишь экспресс, аркан, профиль, "
-            "аудио-расклад или консультацию — статус появится здесь."
+            "Пока пусто. Когда оформишь экспресс, расклад на 2027, аркан, "
+            "профиль, аудио-расклад или консультацию — статус появится здесь.\n\n"
+            "Экспресс: голос в течение 24 часов после оплаты.\n"
+            "Расклад на 2027: голос до 30 декабря."
         )
     else:
         parts = ["📦 <b>Мои заказы</b>\n"]
+        for order in ny_orders:
+            parts.append(ny_order_user_block(order))
         for pay in payments:
             created = (pay.get("created_at") or "")[:16].replace("T", " ")
+            order = payment_order_data(pay)
+            wait = ""
+            if order.get("product") == "express":
+                wait = "\nПосле оплаты голос пришлю в течение 24 часов."
             parts.append(
                 f"⏳ Ожидает оплату · {h(pay.get('description') or 'заказ')} · "
-                f"{pay.get('amount_rub') or '—'} ₽\n"
+                f"{pay.get('amount_rub') or '—'} ₽"
+                f"{wait}\n"
                 f"{h(created)}"
             )
         for lead in leads:
             status = LEAD_STATUS_LABELS.get(lead.get("status") or "new", lead.get("status"))
             created = (lead.get("created_at") or "")[:16].replace("T", " ")
-            parts.append(
+            wait = lead_voice_wait_line(lead)
+            block = (
                 f"{status} · #{lead['id']} · {h(lead.get('topic') or '—')}\n"
-                f"{h(lead.get('format') or '—')}\n"
-                f"{h(created)}"
+                f"{h(lead.get('format') or '—')}"
             )
+            if wait:
+                block += f"\n{wait}"
+            block += f"\n{h(created)}"
+            parts.append(block)
         text = "\n\n".join(parts)
     await safe_edit(
         call.message,
@@ -4096,6 +4205,22 @@ async def list_ny_waiting_voice(limit: int = 20) -> list[dict]:
             LIMIT ?
             """,
             (limit,),
+        ) as cur:
+            return [dict(row) for row in await cur.fetchall()]
+
+
+async def list_user_ny_orders(user_id: int, limit: int = 10) -> list[dict]:
+    async with aiosqlite.connect(DB_PATH) as db:
+        db.row_factory = aiosqlite.Row
+        async with db.execute(
+            """
+            SELECT * FROM ny_orders
+            WHERE user_id = ?
+              AND status IN ('awaiting_payment', 'payment_sent', 'paid', 'answer_sent')
+            ORDER BY id DESC
+            LIMIT ?
+            """,
+            (user_id, limit),
         ) as cur:
             return [dict(row) for row in await cur.fetchall()]
 
@@ -4424,8 +4549,25 @@ async def ny_admin_close(call: CallbackQuery):
     await ny_admin_set_status(call, "closed_unpaid", "Закрыто без оплаты")
 
 
+async def apply_bot_profile():
+    """Описание на странице бота и в пустом чате. Обновляется при каждом запуске."""
+    for language_code in ("", "ru"):
+        try:
+            await bot.set_my_short_description(
+                short_description=BOT_SHORT_DESCRIPTION,
+                language_code=language_code,
+            )
+            await bot.set_my_description(
+                description=BOT_DESCRIPTION,
+                language_code=language_code,
+            )
+        except Exception as exc:
+            print(f"Не удалось обновить описание бота ({language_code or 'default'}): {exc}")
+
+
 async def on_startup():
     await init_db()
+    await apply_bot_profile()
     scheduler.start()
     if payments_enabled():
         scheduler.add_job(
@@ -4482,7 +4624,7 @@ async def unknown_message(message: Message, state: FSMContext):
         await message.answer(CHANNEL_OPEN_STEPS, reply_markup=get_subscribe_keyboard())
         return
     rows = [
-        [InlineKeyboardButton(text="⚡️ Экспресс · одна ситуация", callback_data="express_spread")],
+        [InlineKeyboardButton(text="⚡️ Экспресс · голос · 990 ₽", callback_data="express_spread")],
     ]
     if ny_orders_open():
         rows.append([
