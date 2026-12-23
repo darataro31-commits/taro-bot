@@ -14,7 +14,9 @@ import requests
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
 from bs4 import BeautifulSoup
 from dotenv import load_dotenv
-from aiogram import Bot, Dispatcher, F
+from typing import Any, Awaitable, Callable
+
+from aiogram import BaseMiddleware, Bot, Dispatcher, F
 from aiogram.filters import Command, CommandStart, CommandObject
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
@@ -24,6 +26,7 @@ from aiogram.types import (
     CallbackQuery,
     InlineKeyboardMarkup,
     InlineKeyboardButton,
+    TelegramObject,
 )
 from aiogram.client.default import DefaultBotProperties
 from aiogram.exceptions import TelegramBadRequest
@@ -809,13 +812,16 @@ async def poll_payments():
 
 
 # ================= ПОДПИСКА =================
-async def check_subscriptions(user_id: int) -> bool:
+async def check_subscriptions(user_id: int, *, fail_open: bool = False) -> bool:
     for channel in CHANNELS:
         try:
             member = await bot.get_chat_member(channel, user_id)
             if member.status not in ("member", "administrator", "creator"):
                 return False
         except Exception:
+            if fail_open:
+                logging.exception("Не удалось проверить канал %s для %s", channel, user_id)
+                continue
             return False
     return True
 
@@ -825,6 +831,55 @@ def get_subscribe_keyboard():
         [InlineKeyboardButton(text="📢 Открыть канал @darinsight", url="https://t.me/darinsight")],
         [InlineKeyboardButton(text="✅ Я добавила канал", callback_data="check_sub")]
     ])
+
+
+async def ask_to_add_channel(event: Message | CallbackQuery) -> None:
+    if isinstance(event, CallbackQuery):
+        await event.answer(
+            "Сначала добавь канал @darinsight: «Добавить в новости», затем «Добавить в чаты»",
+            show_alert=True,
+        )
+        if event.message:
+            await event.message.answer(
+                CHANNEL_OPEN_STEPS,
+                reply_markup=get_subscribe_keyboard(),
+            )
+        return
+    await event.answer(CHANNEL_OPEN_STEPS, reply_markup=get_subscribe_keyboard())
+
+
+class ChannelGateMiddleware(BaseMiddleware):
+    """После входа снова проверяет, что человек остался в канале."""
+
+    async def __call__(
+        self,
+        handler: Callable[[TelegramObject, dict[str, Any]], Awaitable[Any]],
+        event: TelegramObject,
+        data: dict[str, Any],
+    ) -> Any:
+        user = data.get("event_from_user")
+        if user is None or user.id == ADMIN_ID:
+            return await handler(event, data)
+
+        if isinstance(event, Message):
+            text = (event.text or "").strip()
+            if text.startswith("/start"):
+                return await handler(event, data)
+        elif isinstance(event, CallbackQuery) and event.data == "check_sub":
+            return await handler(event, data)
+
+        subscribed = await check_subscriptions(user.id, fail_open=True)
+
+        if subscribed:
+            return await handler(event, data)
+
+        if isinstance(event, (Message, CallbackQuery)):
+            await ask_to_add_channel(event)
+        return None
+
+
+dp.message.outer_middleware(ChannelGateMiddleware())
+dp.callback_query.outer_middleware(ChannelGateMiddleware())
 
 
 def ny_offer_row() -> list[InlineKeyboardButton] | None:
@@ -3336,7 +3391,10 @@ async def send_horoscope(call: CallbackQuery):
         f"🌟 <b>Гороскоп — {name}</b> · бесплатно\n\n{get_horoscope(sign)}\n\n"
         "Если хочешь разобрать свою ситуацию — есть экспресс. Ответ в течение 24 часов."
     )
-    await safe_edit(call.message, text, after_value_kb("horoscope"))
+    kb = after_value_kb("horoscope")
+    kb.inline_keyboard[:] = with_ny_offer(kb.inline_keyboard)
+    await safe_edit(call.message, text, kb)
+    await call.answer()
 
 
 @dp.callback_query(F.data == "mini_spread_intro")
